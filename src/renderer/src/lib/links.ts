@@ -30,6 +30,11 @@ export const openTarget = async (target: string, from: string, aside = false): P
   const link = parseTarget(target)
   const resolved = link.file === '' ? from : resolveLink(link.file, files, from)
   if (resolved === null) {
+    // NOTE: an address such as obsidian://… or javascript:… is not the name of a note, so no file is made for it
+    if (/^[a-z][a-z0-9+.-]+:\S/i.test(link.file)) {
+      toast('Sandox does not open this kind of link', 'error')
+      return
+    }
     if (['pdf', 'docx', 'image', 'video', 'audio', 'csv'].includes(kindOf(link.file))) {
       toast(`${link.file} is not in this vault`, 'error')
       return

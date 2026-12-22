@@ -76,7 +76,7 @@ audio.addEventListener('timeupdate', () => {
   const { path } = get()
   if (path !== null && Math.abs(audio.currentTime - lastSaved) > 5) {
     lastSaved = audio.currentTime
-    savePosition(path, audio.currentTime)
+    savePosition(path, placeNow())
   }
 })
 audio.addEventListener('durationchange', () => set({ duration: Number.isFinite(audio.duration) ? audio.duration : 0 }))
@@ -95,11 +95,14 @@ audio.addEventListener('error', () => {
   set({ playing: false })
 })
 
+// Where to carry on next time. A track that was heard to the end starts over.
+const placeNow = (): number => (audio.ended || (audio.duration > 0 && audio.currentTime > audio.duration - 3) ? 0 : audio.currentTime)
+
 export const playAudio = async (path: string, at?: number): Promise<void> => {
   const current = get()
   videoEl?.pause()
   void context?.resume()
-  if (current.path !== null && current.path !== path) savePosition(current.path, audio.currentTime)
+  if (current.path !== null && current.path !== path) savePosition(current.path, placeNow())
   if (current.path !== path) {
     audio.src = vaultUrl(path)
     audio.playbackRate = current.rate
@@ -207,7 +210,7 @@ export const pauseAudio = (): void => audio.pause()
 
 export const stopAudio = (): void => {
   const { path } = get()
-  if (path !== null) savePosition(path, audio.currentTime)
+  if (path !== null) savePosition(path, placeNow())
   audio.pause()
   audio.removeAttribute('src')
   audio.load()
