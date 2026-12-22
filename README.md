@@ -1,119 +1,148 @@
-<p align="center">
-  <img src="build/icons/256x256.png" width="112" alt="Sandox icon">
-</p>
+<div align="center">
 
-<h1 align="center">Sandox</h1>
+<img src="build/icons/256x256.png" width="120" alt="">
 
-<p align="center">
-  A local-first home for your notes, PDFs, video and music,<br>
-  and a knowledge graph your AI assistant can read.
-</p>
+# Sandox
 
-<p align="center">
-  <a href="#install">Install</a> ·
-  <a href="#what-it-opens">What it opens</a> ·
-  <a href="#the-knowledge-graph">Knowledge graph</a> ·
-  <a href="#use-it-from-an-ai-assistant">AI assistants</a> ·
-  <a href="#build-from-source">Build</a>
-</p>
+**Your notes, PDFs, lectures and music in one place that you can ask questions.**<br>
+Plain files. On your computer. No account, no cloud, no tracking.
 
-![A note in Sandox with the PDF it cites open beside it](docs/screenshots/hero.png)
+[![CI](https://github.com/Hexopan-Lab/Sandox/actions/workflows/ci.yml/badge.svg)](https://github.com/Hexopan-Lab/Sandox/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8d7ef7)](LICENSE)
+![Platforms](https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-2cc5c9)
 
-Sandox opens any folder as a vault and keeps everything as plain files on your disk. An existing Obsidian vault works as it is. There are no accounts and no cloud, and nothing leaves your computer.
+[**Get it**](#get-it) · [See it](#see-it) · [Coming from Obsidian](#coming-from-obsidian) · [For AI assistants](#give-your-ai-assistant-a-memory) · [Your files are safe](#your-files-are-safe)
 
-It differs from other Markdown apps in two ways:
+<br>
 
-- **Everything is a first-class file.** A PDF, a lecture video and an album are opened, searched and linked the same way a note is. A link can point at a page (`[[paper.pdf#page=5]]`) or a moment (`[[lecture.mp4#t=12:34]]`).
-- **The vault is a knowledge graph an assistant can use.** A built-in [MCP](https://modelcontextprotocol.io) server lets any compatible AI assistant search the vault, read notes, PDF pages and transcripts, and follow the links between them.
+![Writing a note, previewing a link, then asking a question and opening the PDF page that answers it](docs/screenshots/demo.gif)
 
-## What it opens
+</div>
 
-| Type | What you get |
-|---|---|
-| Notes (Markdown) | Write, split and read modes, `[[wikilinks]]`, backlinks, `#tags`, aliases, embeds (`![[note#heading]]`), callouts, tasks, frontmatter properties and maths |
-| PDF | Fit-width reader that remembers your page; link to a page with `[[paper.pdf#page=5]]` |
-| Video | Keyboard control, speed, picture-in-picture, resume, and subtitles from a `.srt` or `.vtt` file with the same name |
-| Music and audio | Plays while you work, with a waveform, a queue of the folder, speed and resume |
-| LaTeX | Editor with an instant preview; `⌘B` compiles to PDF when latexmk, tectonic, xelatex or pdflatex is installed |
-| Images, CSV, JSON, YAML, code, Word | Built-in viewers and editors |
+<br>
 
-## A tour
+Most note apps treat a PDF, a lecture or an album as an attachment. In Sandox they are part of the notebook: you open them, search inside them and link to the exact **page** or **second**. When you ask a question, the answer can come from any of them.
 
-### Write next to your sources
+Point it at a folder. If that folder is an Obsidian vault, your notes and links already work.
 
-Hold `⌘` (or `Ctrl`) and click any file or link to open it beside your note. While a video or recording plays, `⌘⇧T` drops a link to the current moment into your note; clicking it later jumps back to that moment.
+## See it
 
-![A note with an embedded note, beside a lecture video with subtitles](docs/screenshots/video.png)
+### Ask your own notes
 
-### Write, split, read
+Press `⌘J` and ask. Sandox finds the passages that matter, writes a short answer and numbers its sources. Click a number to land on the note, the PDF page or the moment in the lecture.
 
-`⌘E` switches between writing, a split view and reading. The inspector (`⌘I`) shows the outline, what links here, what this note links to, related files and keywords.
+![An answer with numbered sources beside a note and the PDF page it cites](docs/screenshots/hero.png)
 
-![Split view with the inspector showing outline, backlinks and outgoing links](docs/screenshots/writing.png)
+On a Mac with Apple Intelligence, the answer is written by the model built into macOS. **It works offline, needs no API key, and your notes never leave the machine.** Everywhere else you still get the matching passages.
+
+### Write without seeing the Markdown
+
+Marks disappear as you type. Pictures, tables, maths, callouts and tasks are drawn in place, and whatever the cursor touches turns back into plain Markdown.
+
+![A note in live preview with a picture, links and tasks](docs/screenshots/writing.png)
+
+Type `/` for a table or a callout, `[[` to link, or paste a screenshot straight in.
+
+### Look behind a link without leaving
+
+Rest the pointer on a link. A note, a PDF page or a video frame appears.
+
+![A PDF page previewed by hovering over a link](docs/screenshots/preview.png)
+
+### Read, select, quote
+
+Select a sentence in a PDF, press **Quote in note**, and it lands in your note with a link back to that page.
+
+![Text selected in a PDF with the Quote in note button](docs/screenshots/pdf.png)
+
+### Study from video
+
+Subtitles sit next to the video as a plain `.srt` or `.vtt` file, so a lecture can be searched and asked about like any note. `⌘⇧T` drops the current moment into your note. Switch tabs and the video keeps playing in the corner.
+
+![A note beside a lecture video with subtitles](docs/screenshots/video.png)
+
+### Play your music
+
+Covers, titles, shuffle, a waveform and a visualiser that follows the sound. It keeps playing while you write.
+
+![The music player with its visualiser](docs/screenshots/audio.png)
 
 ### Find anything
 
-`⌘K` opens one palette for files, text inside files, commands and new notes. Type `>` for commands and `#` for tags. `⌘↵` opens the result beside what you have open.
+`⌘K` searches names, commands and the text inside every note, transcript and PDF. Best match first.
 
-![The palette finding files and text](docs/screenshots/palette.png)
+![Search results from a PDF page and a note](docs/screenshots/palette.png)
 
-### Music that keeps playing
+Narrow it down with `"exact words"`, `-without`, `#tag`, `type:pdf` or `path:folder`. On an Apple silicon Mac, searching a test vault of 6,000 notes takes about a tenth of a second.
 
-![The audio player with its waveform](docs/screenshots/audio.png)
+### See how it connects
 
-### Also
+Notes, papers, videos and songs share one graph.
 
-- **Tasks**: every open checkbox in the vault in one panel
-- **Quick capture** (`⌘⇧N`): a thought or a task goes straight into one `Inbox` note
-- **Focus mode** (`⌘.`): hides everything but the page
-- **Library**: every file as a card, sorted and filtered by type
-- **20 themes**, light and dark, and a choice of app icons
+![The link graph with notes, a PDF, a video and pictures](docs/screenshots/graph.png)
 
-![The same note in a light theme](docs/screenshots/light.png)
+### Pick up where you left off
 
-Every shortcut is listed in **Settings → Shortcuts**.
+Home shows the film you left halfway, your recent files and everything still to do.
 
-## The knowledge graph
+![The Home screen](docs/screenshots/home.png)
 
-![The link graph showing notes, a PDF, a video, a song and tags](docs/screenshots/graph.png)
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/light.png" alt="A note with a table, a formula and code in a light theme"></td>
+<td width="50%"><img src="docs/screenshots/rtl.png" alt="A Persian note reading from right to left"></td>
+</tr>
+<tr>
+<td align="center"><b>20 themes</b>, light and dark</td>
+<td align="center"><b>Persian, Arabic and Hebrew</b> read the right way, line by line</td>
+</tr>
+</table>
 
-Every file is a node, not only notes. A PDF, a video or a recording joins the graph as soon as a note links to it, and the link keeps the page, time or heading it points at. A subtitle file next to a video is treated as that video's transcript, so recordings can be searched and read.
+**And also:** version history with one-click restore · split view · quick capture (`⌘⇧N`) · every task in one list · mentions you forgot to link · focus mode · LaTeX with instant preview · viewers for CSV, JSON, YAML, code and Word
 
-The graph is built from what is already in your files:
+## Get it
 
-| In your files | In the graph |
-|---|---|
-| `[[Note]]`, `[text](note.md)` | a link between two files |
-| `[[paper.pdf#page=5]]`, `[[talk.mp4#t=12:34]]`, `[[Note#Heading]]` | a link that carries a locator |
-| `![[Note]]`, `![[image.png]]` | an embed |
-| `lecture.mp4` next to `lecture.srt` | a video and its transcript |
-| `tags:` and `aliases:` in frontmatter, `#tag` in text | properties of the note |
+There is no ready-made download yet. Building it takes three commands and [Node.js 22](https://nodejs.org) or newer:
 
-The **knowledge map** groups files by the topics they share, including files that nobody linked by hand.
-
-![The knowledge map grouping files around shared keywords](docs/screenshots/map.png)
-
-To use the graph in your own scripts, run **Export knowledge graph as JSON** from the palette. It writes `.sandox/graph.json`:
-
-```json
-{
-  "nodes": [
-    { "id": "Research/Spaced repetition.md", "kind": "markdown", "title": "Spaced repetition", "tags": ["memory"], "aliases": ["SRS"] },
-    { "id": "Papers/review.pdf", "kind": "pdf", "title": "review.pdf", "tags": [], "aliases": [] }
-  ],
-  "edges": [
-    { "source": "Research/Spaced repetition.md", "target": "Papers/review.pdf", "type": "link", "locator": "page=2" },
-    { "source": "Lectures/memory.mp4", "target": "Lectures/memory.srt", "type": "transcript", "locator": null }
-  ],
-  "unresolved": [{ "source": "Research/Spaced repetition.md", "target": "Leitner box" }]
-}
+```bash
+git clone https://github.com/Hexopan-Lab/Sandox.git
+cd Sandox
+npm install
 ```
 
-## Use it from an AI assistant
+Then, for your system:
 
-Sandox includes a [Model Context Protocol](https://modelcontextprotocol.io) server. Any assistant or agent that supports MCP can use your vault as its memory. The server runs on your computer, only while the assistant is using it, and reads the same plain files the app does.
+| | Command | You get |
+|---|---|---|
+| **macOS** (Apple silicon) | `npm run app:mac` | `dist/mac-arm64/Sandox.app`. Drag it to Applications |
+| **Windows** | `npm run dist:win` | An installer in `dist/` |
+| **Linux** | `npm run dist:linux` | An AppImage and a `.deb` in `dist/` |
 
-**Set it up:** open **Settings → Assistants**, press **Copy**, and paste the result into your assistant's MCP settings. It looks like this:
+Version 0.6 has been tested on macOS. The Windows and Linux builds need testers, and [reports are welcome](https://github.com/Hexopan-Lab/Sandox/issues).
+
+<details>
+<summary><b>What on-device answers need</b></summary>
+<br>
+
+macOS 26 or later, a Mac with Apple Intelligence turned on, and the Swift compiler when you build (`xcode-select --install`). Without them everything else works, and Ask shows the passages it found instead of a written answer. Apple's model supports a fixed list of languages; Persian is not on it yet.
+
+</details>
+
+## Coming from Obsidian
+
+Open your vault as it is. Nothing is converted or moved, and you can keep using both.
+
+| Works as it is | Not in Sandox |
+|---|---|
+| `[[Links]]`, aliases, `#tags`, `![[embeds]]`, block and heading links | Community plugins |
+| Callouts, tasks, properties, tables, maths, `==highlights==` | Canvas and Bases (a `.canvas` file opens as JSON) |
+| Backlinks, graph, live preview, hover preview, version history | Templates and daily notes |
+
+## Give your AI assistant a memory
+
+Sandox includes a [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude or any other MCP client can search your vault, read a PDF page or a transcript, and follow links between them.
+
+Open **Settings → Assistants**, press **Copy**, and paste the result into your assistant:
 
 ```json
 {
@@ -127,81 +156,86 @@ Sandox includes a [Model Context Protocol](https://modelcontextprotocol.io) serv
 }
 ```
 
-From a source checkout you can run it with Node instead: `node out/main/mcp.js /path/to/your/vault`.
-
-**What the assistant can do:**
-
-| Tool | What it does |
+| Tool | What the assistant can do with it |
 |---|---|
-| `overview` | Counts by file type, the most used tags and the most recently changed notes |
-| `search` | Full-text search over notes, transcripts, code and data; `#tag` finds notes with a tag |
-| `read` | Reads a note by path or by name. A PDF comes back page by page, a video or recording as its transcript, a Word file as text |
-| `list` | Lists files by folder, type or tag |
-| `links` | What a file links to, what links to it and the sentence that mentions it, with page and time locators |
-| `graph` | The whole graph as JSON, or only the files within a few hops of one file |
-| `create_note`, `append_to_note` | Only when you allow writing |
+| `overview` | See what is in the vault |
+| `search` | Search notes, transcripts, code and PDFs |
+| `read` | Read a note, a PDF page, a transcript or a Word file |
+| `list` | List files by folder, type or tag |
+| `links` | See what links to a file, and the sentence that does it |
+| `graph` | Get the whole graph, or the part around one file |
+| `create_note`, `append_to_note` | Only if you allow it |
 
-The server is **read-only by default**. Tick "Let the assistant create notes and add to them" (which adds `--write`) to allow the two writing tools. They can create a new note or add to the end of one; they cannot delete or overwrite.
+It is **read-only until you say otherwise**. Even then it can only create Markdown notes or add to the end of one. It cannot delete, overwrite or touch hidden folders. An assistant in the cloud does receive what it reads, so point it at a vault you are happy to share.
 
 ## Your files are safe
 
-- **Plain files.** Notes are Markdown; nothing is locked in a database. Sandox keeps its own cache in a `.sandox` folder that you can delete at any time.
-- **Atomic saves.** A note is written to a temporary file and then swapped in, so a crash cannot leave a half-written note.
-- **Nothing is lost on quit.** Unsaved edits are written before a window closes.
-- **Conflicts are kept, not overwritten.** If a file changes on disk while you are editing it (a sync tool, another editor), your version is saved and the other version is kept beside it as a "conflicted copy".
-- **Renaming keeps links working.** When you rename or move a file or folder, links that would break are rewritten.
-- **Trash, not delete.** Removing a file moves it to the system Trash.
+A notes app has one job it must never fail at.
 
-## Install
+- **Plain files.** Markdown in a folder, readable by anything, forever.
+- **Two apps, one note.** If another program edits a note while you type, changes to different lines are merged. If both changed the same line, both versions are kept.
+- **Nothing lost on the way out.** Closing a tab, switching vaults and quitting all wait for the save. If the disk refuses, Sandox tells you and keeps trying.
+- **A way back.** Earlier versions of your notes are kept as you write.
+- **Links survive.** Rename or move a file and the links to it follow.
+- **Your format is respected.** Windows line endings stay, and text that is not UTF-8 opens read-only.
 
-Release builds are published on the [Releases](https://github.com/Hexopan-Lab/Sandox/releases) page:
+The cache and version history live in a `.sandox` folder inside the vault. Deleting it loses the history, never a note.
 
-| Platform | File |
-|---|---|
-| macOS (Apple Silicon) | `Sandox-<version>-arm64.dmg` |
-| macOS (Intel) | `Sandox-<version>-x64.dmg` |
-| Windows (x64 and ARM) | `Sandox-Setup-<version>.exe` |
-| Linux | `Sandox-<version>.AppImage` or `sandox_<version>_amd64.deb` |
+## Good to know
 
-The macOS builds are not notarized. On first launch, right-click the app and choose **Open**.
+- Search and Ask match words, not meaning. Use words that are in your notes.
+- A video without subtitles, or a PDF made of scanned pictures, has no text to search.
+- Pictures on the web are not loaded in notes, so no site learns what you are reading.
+- One vault is open at a time.
 
-## Build from source
+## Under the hood
 
-Requires Node.js 22 or newer.
+Electron, React, CodeMirror and pdf.js, with a small Swift helper for the on-device model.
 
 ```bash
-git clone https://github.com/Hexopan-Lab/Sandox.git
-cd Sandox
-npm install
-npm run dev          # run in development
-npm test             # unit tests
+npm run dev         # run it while you work on it
+npm test            # unit tests
 npm run typecheck
-npm run app:mac      # Sandox.app in dist/mac-arm64
-npm run dist:mac     # .dmg and .zip
-npm run dist:win     # NSIS installer
-npm run dist:linux   # AppImage and .deb
 ```
 
-Packages are written to `dist/`.
+<details>
+<summary><b>Where things live</b></summary>
+<br>
 
-### How the code is laid out
-
-| Path | What lives there |
+| Path | What it does |
 |---|---|
-| `src/main/indexer.ts` | The vault index: file walk, note parsing, search, graph, link rewriting. No Electron code, so the app and the MCP server share it |
-| `src/main/mcp.ts` | The MCP server |
-| `src/main/vault.ts`, `src/main/index.ts` | File access, watching, saving and the app window |
-| `src/shared` | Types, themes and path and link helpers used on both sides |
-| `src/renderer` | The interface: React, CodeMirror, pdf.js |
-| `tests` | Unit tests for links, the index and the MCP server |
+| `src/main/indexer.ts`, `query.ts` | Reads the vault: links, search, graph, renames |
+| `src/main/docs.ts`, `history.ts` | Saving without losing anything, and earlier versions |
+| `src/main/brain.ts`, `native/brain.swift` | Ask: finds passages, then talks to the model in macOS |
+| `src/main/mcp.ts` | The server for AI assistants |
+| `src/renderer/src/lib/livePreview.ts` | Live preview in the editor |
+| `src/shared` | Links, tasks, types and themes used by both sides |
+| `tests` | Tests for links, saving, tasks, the index and the MCP server |
 
-## Known limits
+The indexer, saving and the MCP server contain no Electron code, so they can be tested and run on their own.
 
-- Search matches text literally. There is no fuzzy or meaning-based search yet.
-- A video or recording without a subtitle file has no searchable content.
-- A PDF made of scanned images has no text to search or read.
-- One vault is open at a time, in one window.
+</details>
 
-## License
+<details>
+<summary><b>The graph as JSON</b></summary>
+<br>
 
-[MIT](LICENSE)
+Run **Export knowledge graph as JSON** from `⌘K` to get `.sandox/graph.json` for your own scripts. Links keep the page, time or heading they point at:
+
+```json
+{
+  "nodes": [{ "id": "Papers/A short guide to Orion.pdf", "kind": "pdf", "title": "A short guide to Orion.pdf" }],
+  "edges": [{ "source": "Sky/Orion Nebula.md", "target": "Papers/A short guide to Orion.pdf", "type": "link", "locator": "page=2" }]
+}
+```
+
+</details>
+
+Found a bug or have an idea? [Open an issue](https://github.com/Hexopan-Lab/Sandox/issues). If Sandox is useful to you, a star helps others find it.
+
+<div align="center">
+<br>
+
+[MIT License](LICENSE) · The space pictures in the screenshots are computer-generated, not photographs.
+
+</div>
