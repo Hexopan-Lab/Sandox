@@ -23,6 +23,7 @@ import {
   Search,
   Settings,
   Sigma,
+  Sparkles,
   Table2,
   Waypoints,
   X,
@@ -31,8 +32,8 @@ import {
 import { useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react'
 import type { SearchHit, TreeNode } from '@shared/types'
 import { isMac } from '../lib/commands'
-import { baseName, dirName, GRAPH_TAB, joinPath, kindOf, LIBRARY_TAB, MAP_TAB, stem, type FileKind } from '../lib/files'
-import { openByUser } from '../lib/links'
+import { baseName, dirName, GRAPH_TAB, isTextKind, joinPath, kindOf, LIBRARY_TAB, linkNameFor, MAP_TAB, stem, type FileKind } from '../lib/files'
+import { openByUser, openHit } from '../lib/links'
 import {
   closeVault,
   createFolder,
@@ -50,7 +51,6 @@ import {
   type LeftPanel,
   type MenuItem
 } from '../store'
-import { revealLine } from './Editor'
 import { NowPlaying } from './Media'
 
 const KIND_ICON: Record<FileKind, { icon: LucideIcon; tone: string }> = {
@@ -102,6 +102,12 @@ export const fileMenu = (path: string, isDir = false): MenuItem[] => [
         { label: '', separator: true }
       ]),
   { label: 'Rename…', action: () => void promptRename(path) },
+  ...(isDir
+    ? []
+    : [
+        { label: 'Copy link', action: () => void navigator.clipboard.writeText(`[[${linkNameFor(path, useStore.getState().files)}]]`) },
+        ...(isTextKind(kindOf(path)) ? [{ label: 'Version history…', action: () => useStore.setState({ versionsOf: path }) }] : [])
+      ]),
   { label: 'Copy path', action: () => void navigator.clipboard.writeText(path) },
   { label: 'Reveal in folder', action: () => void window.sandox.vault.reveal(path) },
   ...(isDir ? [] : [{ label: 'Open in default app', action: () => void window.sandox.vault.openExternal(path).catch(reportError) }]),
@@ -138,7 +144,7 @@ const TreeRow = ({ node, depth }: { node: TreeNode; depth: number }): React.JSX.
         draggable
         onDragStart={(e) => {
           e.dataTransfer.setData(DRAG_TYPE, node.path)
-          e.dataTransfer.effectAllowed = 'move'
+          e.dataTransfer.effectAllowed = 'copyMove'
         }}
         onDragOver={(e) => {
           if (!isDir) return
@@ -174,7 +180,7 @@ const FilesPanel = (): React.JSX.Element => {
           onClick={(e) => {
             const r = e.currentTarget.getBoundingClientRect()
             openMenu(r.left, r.bottom + 4, [
-              { label: 'Switch vault…', action: closeVault },
+              { label: 'Switch vault…', action: () => void closeVault() },
               { label: 'Reveal vault in folder', action: () => void window.sandox.vault.reveal('.') },
               { label: 'Settings', hint: isMac ? '⌘,' : 'Ctrl ,', action: () => useStore.setState({ settingsOpen: true }) }
             ])
@@ -223,20 +229,13 @@ const FilesPanel = (): React.JSX.Element => {
   )
 }
 
-const Highlight = ({ text, query }: { text: string; query: string }): React.JSX.Element => {
-  const i = text.toLowerCase().indexOf(query.toLowerCase())
-  if (i < 0 || query === '') return <>{text}</>
-  return (
-    <>
-      {text.slice(0, i)}
-      <mark>{text.slice(i, i + query.length)}</mark>
-      {text.slice(i + query.length)}
-    </>
-  )
-}
-
-const openAtLine = (path: string, line: number): void => {
-  void openFile(path).then(() => window.setTimeout(() => revealLine(path, line - 1), 60))
+// Marks every word of the query, leaving out filters such as type:pdf and words that were excluded.
+export const Highlight = ({ text, query }: { text: string; query: string }): React.JSX.Element => {
+  const words = [...query.matchAll(/(-?)(?:(tag|path|file|type|kind):)?(?:"([^"]+)"|(\S+))/gi)]
+    .filter((m) => m[1] !== '-' && m[2] === undefined)
+    .map((m) => (m[3] ?? m[4] ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  if (words.length === 0) return <>{text}</>
+  return <>{text.split(new RegExp(`(${words.join('|')})`, 'gi')).map((part, i) => (i % 2 === 1 ? <mark key={i}>{part}</mark> : part))}</>
 }
 
 const SearchPanel = (): React.JSX.Element => {
@@ -309,7 +308,7 @@ const SearchPanel = (): React.JSX.Element => {
             </div>
           </>
         )}
-        {q === '' && tags.length === 0 && <div className="muted pad small">Type to search every note, document and code file.</div>}
+        {q === '' && <div className="search-help muted small">Finds files that contain every word, in notes, PDFs, transcripts and code. Narrow it down with <kbd>"exact words"</kbd> <kbd>-without</kbd> <kbd>#tag</kbd> <kbd>type:pdf</kbd> <kbd>path:folder</kbd></div>}
         {names.length > 0 && <div className="result-section">Names</div>}
         {names.map((f) => (
           <div key={f} className="result-file" onClick={() => void openByUser(f)}>
@@ -317,7 +316,7 @@ const SearchPanel = (): React.JSX.Element => {
             <span><Highlight text={baseName(f)} query={q} /></span>
           </div>
         ))}
-        {grouped.length > 0 && <div className="result-section">Text · {hits.length}{hits.length >= 300 ? '+' : ''}</div>}
+        {grouped.length > 0 && <div className="result-section">Text · {hits.length}{hits.length >= 200 ? '+' : ''}</div>}
         {grouped.map(([path, list]) => (
           <div key={path} className="result-group">
             <div className="result-file" onClick={() => void openFile(path)}>
@@ -326,7 +325,8 @@ const SearchPanel = (): React.JSX.Element => {
               <span className="count">{list.length}</span>
             </div>
             {list.slice(0, 6).map((h) => (
-              <div key={`${h.path}:${h.line}`} className="result-line" onClick={() => openAtLine(path, h.line)}>
+              <div key={`${h.page ?? 0}:${h.line}`} className="result-line" dir="auto" onClick={(e) => void openHit(h, e.metaKey || e.ctrlKey)}>
+                {h.page !== undefined && <b>p. {h.page}</b>}
                 <span><Highlight text={h.text} query={q} /></span>
               </div>
             ))}
@@ -338,7 +338,7 @@ const SearchPanel = (): React.JSX.Element => {
   )
 }
 
-const plainTask = (text: string): string =>
+export const plainTask = (text: string): string =>
   text
     .replace(/!?\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
     .replace(/!?\[\[([^\]]+)\]\]/g, '$1')
@@ -376,10 +376,10 @@ const TasksPanel = (): React.JSX.Element => {
             </div>
             {g.tasks.map((task) => (
               <div key={task.line} className={`task-row ${task.done ? 'done' : ''}`}>
-                <button className={`round-check ${task.done ? 'on' : ''}`} onClick={() => void toggleTaskLine(g.path, task.line)}>
+                <button className={`round-check ${task.done ? 'on' : ''}`} onClick={() => void toggleTaskLine(g.path, task.line, task.text)}>
                   {task.done && <Check size={10} strokeWidth={3} />}
                 </button>
-                <span onClick={() => openAtLine(g.path, task.line + 1)}>{plainTask(task.text)}</span>
+                <span dir="auto" onClick={() => void openHit({ path: g.path, line: task.line + 1, text: '' })}>{plainTask(task.text)}</span>
               </div>
             ))}
           </div>
@@ -402,12 +402,22 @@ const VIEWS: { tab: string; icon: LucideIcon; title: string }[] = [
   { tab: MAP_TAB, icon: Orbit, title: 'Knowledge map' }
 ]
 
+const WIDTH = 'sandox.sidebar'
+
 export const Sidebar = (): React.JSX.Element | null => {
   const panel = useStore((s) => s.leftPanel)
   const active = useStore((s) => s.active)
+  const [width, setWidth] = useState(() => Math.min(480, Math.max(190, Number(localStorage.getItem(WIDTH) ?? '252') || 252)))
   if (panel === null) return null
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" style={{ width }}>
+      <div
+        className="side-resizer"
+        onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+        onPointerMove={(e) => e.buttons === 1 && setWidth(Math.min(480, Math.max(190, e.clientX)))}
+        onPointerUp={() => localStorage.setItem(WIDTH, String(width))}
+        onDoubleClick={() => setWidth(252)}
+      />
       <div className="side-head">
         <div className="side-modes">
           {MODES.map(({ id, icon: Icon, title }) => (
@@ -420,6 +430,7 @@ export const Sidebar = (): React.JSX.Element | null => {
       {panel === 'tasks' && <TasksPanel />}
       <NowPlaying />
       <div className="side-foot">
+        <button className="today-btn ask-btn" title={`Ask your vault (${isMac ? '⌘J' : 'Ctrl J'})`} onClick={() => setUi({ ask: true })}><Sparkles size={13} /> Ask</button>
         <button className="today-btn" title={`Quick capture to Inbox (${isMac ? '⌘⇧N' : 'Ctrl Shift N'})`} onClick={() => useStore.setState({ capture: true })}>Capture</button>
         <div className="spacer" />
         {VIEWS.map(({ tab, icon: Icon, title }) => (

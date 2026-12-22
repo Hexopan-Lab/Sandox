@@ -1,6 +1,7 @@
+import type { SearchHit } from '@shared/types'
 import { revealLine } from '../components/Editor'
-import { jumpTo, openFile, refreshVault, reportError, toast, useStore } from '../store'
-import { baseName, formatTime, kindOf, parseTarget, resolveLink, slug, stem } from './files'
+import { jumpTo, openFile, refreshVault, reportError, starterText, toast, useStore } from '../store'
+import { formatTime, kindOf, linkNameFor, parseTarget, resolveLink, slug, withNoteExt } from './files'
 import { headingsOf } from './markdown'
 import { currentMedia, playAudio, requestSeek } from './player'
 
@@ -24,18 +25,20 @@ const jumpToHeading = (path: string, heading: string): void => {
   }, 80)
 }
 
-export const openTarget = async (target: string, from: string): Promise<void> => {
+export const openTarget = async (target: string, from: string, aside = false): Promise<void> => {
   const { files, side, active } = useStore.getState()
   const link = parseTarget(target)
   const resolved = link.file === '' ? from : resolveLink(link.file, files, from)
   if (resolved === null) {
-    if (/\.[a-z0-9]+$/i.test(link.file) && kindOf(link.file) !== 'markdown') {
+    if (['pdf', 'docx', 'image', 'video', 'audio', 'csv'].includes(kindOf(link.file))) {
       toast(`${link.file} is not in this vault`, 'error')
       return
     }
-    const path = /\.[a-z0-9]+$/i.test(link.file) ? link.file : `${link.file}.md`
+    // NOTE: “Node.js” in a link that leads nowhere is taken for a note, not for a script to be created
+    const path = kindOf(link.file) === 'markdown' ? link.file : withNoteExt(kindOf(link.file) === 'other' ? link.file : `${link.file}.md`)
     try {
-      await window.sandox.vault.writeText(path, `# ${stem(path)}\n\n`)
+      // NOTE: this never replaces a file, even one the index has not seen yet; if it is already there it is simply opened
+      await window.sandox.vault.createText(path, starterText(path))
       await refreshVault()
       await openFile(path)
     } catch (err) {
@@ -48,14 +51,25 @@ export const openTarget = async (target: string, from: string): Promise<void> =>
     await playAudio(resolved, link.time ?? undefined)
     return
   }
-  const beside = (kind === 'video' || kind === 'pdf') && from === active && resolved !== active && side !== from
+  const beside = aside || (kind === 'video' || kind === 'pdf') && from === active && resolved !== active && side !== from
   if (resolved !== from) await openFile(resolved, { side: beside })
   if (kind === 'video' && link.time !== null) requestSeek(resolved, link.time)
   if (kind === 'pdf' && link.page !== null) jumpTo({ path: resolved, page: link.page })
   if (kind === 'markdown' && link.heading !== null) jumpToHeading(resolved, link.heading)
 }
 
+// Opens a search result at the line, or the page, it was found on.
+export const openHit = async (hit: SearchHit, beside = false): Promise<void> => {
+  await openFile(hit.path, { side: beside })
+  if (hit.page !== undefined) return jumpTo({ path: hit.path, page: hit.page })
+  window.setTimeout(() => {
+    if (revealLine(hit.path, hit.line - 1)) return
+    const above = headingsOf(useStore.getState().docs[hit.path]?.content ?? '').filter((h) => h.line < hit.line).length
+    if (above > 0) jumpTo({ path: hit.path, heading: above - 1 })
+  }, 60)
+}
+
 export const timestampLink = (): string | null => {
   const media = currentMedia()
-  return media === null ? null : `[[${baseName(media.path)}#t=${formatTime(media.time)}]]`
+  return media === null ? null : `[[${linkNameFor(media.path, useStore.getState().files)}#t=${formatTime(media.time)}]]`
 }

@@ -1,14 +1,15 @@
 import DOMPurify from 'dompurify'
-import { ChevronLeft, ChevronRight, Code2, ExternalLink, FileQuestion, FolderOpen, Loader2, Maximize2, Minus, MoveHorizontal, Play, Plus, Table2 } from 'lucide-react'
-import type { PDFDocumentProxy } from 'pdfjs-dist'
-import { useDeferredValue, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { ChevronLeft, ChevronRight, Code2, Copy, ExternalLink, FileQuestion, FolderOpen, Loader2, Maximize2, Minus, MoveHorizontal, Play, Plus, Quote, Table2 } from 'lucide-react'
+import { TextLayer, type PDFDocumentProxy } from 'pdfjs-dist'
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type RefObject } from 'react'
 import type { TexResult } from '@shared/types'
-import { baseName, dirName, extOf, kindOf, vaultUrl, type FileKind } from '../lib/files'
+import { baseName, dirName, extOf, kindOf, linkNameFor, vaultUrl, type FileKind } from '../lib/files'
 import { isMac } from '../lib/commands'
 import { savedPosition, savePosition } from '../lib/player'
 import { texToHtml } from '../lib/tex'
 import { openPdf, type OpenPdf } from '../lib/pdf'
-import { openFile, reportError, saveNow, setContent, useStore, type MdMode } from '../store'
+import { addToNote } from '../lib/quote'
+import { openFile, reportError, saveNow, setContent, toast, useStore, type MdMode } from '../store'
 import { Editor } from './Editor'
 
 export const CodeView = ({ path, kind }: { path: string; kind: FileKind }): React.JSX.Element => {
@@ -17,7 +18,7 @@ export const CodeView = ({ path, kind }: { path: string; kind: FileKind }): Reac
   if (doc === undefined) return <div className="empty-pane">Loading…</div>
   return (
     <div className={`editor-wrap ${kind === 'text' ? 'prose-width' : 'code-width'}`}>
-      <Editor path={path} kind={kind} value={doc.content} onChange={(v) => setContent(path, v)} fontSize={kind === 'text' ? fontSize : fontSize - 1.5} />
+      <Editor path={path} kind={kind} value={doc.content} onChange={(v) => setContent(path, v)} fontSize={kind === 'text' ? fontSize : fontSize - 1.5} readOnly={doc.readOnly} />
     </div>
   )
 }
@@ -133,6 +134,7 @@ export const OtherView = ({ path }: { path: string }): React.JSX.Element => (
 const PdfPage = ({ doc, n, scale, base, onSeen }: { doc: PDFDocumentProxy; n: number; scale: number; base: { w: number; h: number }; onSeen: (n: number) => void }): React.JSX.Element => {
   const canvas = useRef<HTMLCanvasElement>(null)
   const wrap = useRef<HTMLDivElement>(null)
+  const text = useRef<HTMLDivElement>(null)
   const [visible, setVisible] = useState(false)
   const [size, setSize] = useState(base)
 
@@ -162,9 +164,11 @@ const PdfPage = ({ doc, n, scale, base, onSeen }: { doc: PDFDocumentProxy; n: nu
   }, [n, onSeen])
 
   useEffect(() => {
-    if (!visible || canvas.current === null) return
+    if (!visible || canvas.current === null || text.current === null) return
     const c = canvas.current
+    const layerHost = text.current
     let cancelled = false
+    let layer: TextLayer | null = null
     let task: { cancel: () => void; promise: Promise<void> } | null = null
     void doc.getPage(n).then((page) => {
       if (cancelled) return
@@ -173,18 +177,48 @@ const PdfPage = ({ doc, n, scale, base, onSeen }: { doc: PDFDocumentProxy; n: nu
       c.height = vp.height
       task = page.render({ canvas: c, viewport: vp })
       task.promise.catch(() => undefined)
+      // The page is a picture; this invisible text on top of it is what can be selected, copied and quoted.
+      layerHost.replaceChildren()
+      layer = new TextLayer({ textContentSource: page.streamTextContent(), container: layerHost, viewport: page.getViewport({ scale }) })
+      layer.render().catch(() => undefined)
     })
     return () => {
       cancelled = true
       task?.cancel()
+      layer?.cancel()
+      layerHost.replaceChildren()
+      // NOTE: a page that scrolled away gives its pixels back; a long PDF would otherwise fill the memory
+      c.width = 0
+      c.height = 0
     }
   }, [visible, doc, n, scale])
 
   return (
     <div ref={wrap} className="pdf-page" data-page={n} style={{ width: size.w * scale, height: size.h * scale }}>
       <canvas ref={canvas} style={{ width: '100%', height: '100%' }} />
+      <div ref={text} className="textLayer" style={{ '--total-scale-factor': scale, '--scale-factor': scale } as React.CSSProperties} />
     </div>
   )
+}
+
+// Stays on the same line of the same page when the page size changes, for example because a panel was opened next to it.
+const KeepPlace = ({ scroller, scale }: { scroller: RefObject<HTMLDivElement | null>; scale: number }): null => {
+  const place = useRef<{ page: HTMLElement; part: number } | null>(null)
+  useEffect(() => {
+    const el = scroller.current
+    if (el === null) return
+    const remember = (): void => {
+      const page = [...el.querySelectorAll<HTMLElement>('.pdf-page')].find((p) => p.offsetTop + p.offsetHeight > el.scrollTop + 1)
+      place.current = page === undefined ? null : { page, part: (el.scrollTop - page.offsetTop) / page.offsetHeight }
+    }
+    el.addEventListener('scroll', remember, { passive: true })
+    return () => el.removeEventListener('scroll', remember)
+  }, [scroller])
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (el !== null && place.current !== null) el.scrollTop = place.current.page.offsetTop + place.current.part * place.current.page.offsetHeight
+  }, [scale, scroller])
+  return null
 }
 
 export const PdfView = ({ path, version = 0 }: { path: string; version?: number }): React.JSX.Element => {
@@ -243,6 +277,26 @@ export const PdfView = ({ path, version = 0 }: { path: string; version?: number 
     if (loaded !== null) savePosition(`pdf:${path}`, page)
   }, [page, loaded, path])
 
+  const [picked, setPicked] = useState<{ x: number; y: number; text: string; page: number } | null>(null)
+  useEffect(() => {
+    const onSelect = (): void => {
+      const selection = document.getSelection()
+      const host = scroller.current
+      if (host === null || selection === null || selection.isCollapsed || !host.contains(selection.anchorNode)) return setPicked(null)
+      const words = selection.toString().replace(/-\n(?=\p{Ll})/gu, '').replace(/\s+/g, ' ').trim()
+      const range = selection.getRangeAt(0)
+      const start = range.startContainer
+      const from = (start instanceof Element ? start : start.parentElement)?.closest<HTMLElement>('.pdf-page')?.dataset.page
+      if (words === '' || from === undefined) return setPicked(null)
+      const box = range.getBoundingClientRect()
+      const outer = host.getBoundingClientRect()
+      setPicked({ x: Math.min(outer.width - 120, Math.max(120, box.left + box.width / 2 - outer.left)), y: Math.max(8, box.top - outer.top - 42), text: words, page: Number(from) })
+    }
+    document.addEventListener('selectionchange', onSelect)
+    return () => document.removeEventListener('selectionchange', onSelect)
+  }, [])
+  const quote = (): string => (picked === null ? '' : `> ${picked.text}\n> — [[${linkNameFor(path, useStore.getState().files)}#page=${picked.page}]]\n`)
+
   if (error !== null) return <div className="empty-pane">Could not open PDF: {error}</div>
   if (loaded === null) return <div className="empty-pane">Opening PDF…</div>
   const fit = width > 0 ? Math.min(2, Math.max(0.4, (width - 56) / loaded.base.w)) : 1
@@ -250,6 +304,7 @@ export const PdfView = ({ path, version = 0 }: { path: string; version?: number 
   const pages = loaded.doc.numPages
   return (
     <div className="pdf-view">
+      <KeepPlace scroller={scroller} scale={scale} />
       <div className="floating-toggle">
         <button title="Previous page" onClick={() => goTo(Math.max(1, page - 1))}><ChevronLeft size={14} /></button>
         <span className="zoom-label">{page} / {pages}</span>
@@ -260,6 +315,12 @@ export const PdfView = ({ path, version = 0 }: { path: string; version?: number 
         <button title="Zoom in" onClick={() => setZoom(Math.min(4, scale + 0.15))}><Plus size={14} /></button>
         <button title="Fit width" className={zoom === null ? 'on' : ''} onClick={() => setZoom(null)}><MoveHorizontal size={14} /></button>
       </div>
+      {picked !== null && (
+        <div className="pick-bar" style={{ left: picked.x, top: picked.y }} onMouseDown={(e) => e.preventDefault()}>
+          <button onClick={() => void addToNote(quote()).then(() => document.getSelection()?.removeAllRanges())}><Quote size={13} /> Quote in note</button>
+          <button onClick={() => void navigator.clipboard.writeText(quote()).then(() => toast('Quote copied with a link to the page'))}><Copy size={13} /> Copy</button>
+        </div>
+      )}
       <div className="pdf-scroll" ref={scroller}>
         {Array.from({ length: pages }, (_v, i) => <PdfPage key={i} doc={loaded.doc} n={i + 1} scale={scale} base={loaded.base} onSeen={setPage} />)}
       </div>
@@ -397,7 +458,7 @@ export const TexView = ({ path, mode }: { path: string; mode: MdMode }): React.J
   if (doc === undefined) return <div className="empty-pane">Loading…</div>
   const editor = (
     <div className="editor-wrap code-width">
-      <Editor path={path} kind="tex" value={doc.content} onChange={(v) => setContent(path, v)} fontSize={fontSize - 1} />
+      <Editor path={path} kind="tex" value={doc.content} onChange={(v) => setContent(path, v)} fontSize={fontSize - 1} readOnly={doc.readOnly} />
     </div>
   )
   if (mode === 'edit') return editor

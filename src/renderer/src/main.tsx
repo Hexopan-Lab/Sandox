@@ -4,6 +4,7 @@ import { App } from './components/App'
 import 'katex/dist/katex.min.css'
 import './views.css'
 import './styles.css'
+import './future.css'
 
 const root = document.getElementById('root')
 if (root === null) throw new Error('Missing #root')

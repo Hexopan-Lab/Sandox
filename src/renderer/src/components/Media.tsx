@@ -1,4 +1,5 @@
 import {
+  AudioLines,
   Captions,
   ExternalLink,
   Maximize,
@@ -6,9 +7,12 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  ListVideo,
+  Maximize2,
   Repeat,
   RotateCcw,
   RotateCw,
+  Shuffle,
   SkipBack,
   SkipForward,
   Stamp,
@@ -16,10 +20,12 @@ import {
   VolumeX,
   X
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { isMac, stampTime } from '../lib/commands'
-import { baseName, dirName, extOf, formatTime, stem, vaultUrl } from '../lib/files'
+import { baseName, dirName, extOf, formatTime, stem, transcriptFor, vaultUrl } from '../lib/files'
 import {
+  claimSlot,
+  closeMini,
   nextTrack,
   nudgeAudio,
   pauseAudio,
@@ -31,12 +37,16 @@ import {
   seekAudio,
   setRate,
   setVolume,
+  spectrum,
   stopAudio,
   toggleAudio,
   toggleRepeat,
+  toggleShuffle,
   usePlayer,
+  videoEnded,
   waveform
 } from '../lib/player'
+import { readTags, type Tags } from '../lib/tags'
 import { openFile, openMenu, reportError, useStore } from '../store'
 import { formatSize } from './Inspector'
 
@@ -80,10 +90,7 @@ const toVtt = (text: string): string =>
 const useSubtitles = (path: string): string | null => {
   const files = useStore((s) => s.files)
   const [url, setUrl] = useState<string | null>(null)
-  const source = useMemo(() => {
-    const prefix = `${dirName(path) === '' ? '' : `${dirName(path)}/`}${stem(path)}`.toLowerCase()
-    return files.find((f) => f.toLowerCase().startsWith(prefix) && /\.(vtt|srt)$/i.test(f)) ?? null
-  }, [files, path])
+  const source = useMemo(() => transcriptFor(path, files), [files, path])
   useEffect(() => {
     if (source === null) {
       setUrl(null)
@@ -104,10 +111,50 @@ const useSubtitles = (path: string): string | null => {
   return url
 }
 
-export const VideoView = ({ path }: { path: string }): React.JSX.Element => {
+// Where to carry on next time. A video that was watched to the end starts over.
+const placeIn = (el: HTMLVideoElement): number => (el.duration > 0 && el.currentTime > el.duration - 5 ? 0 : el.currentTime)
+
+// The place in a pane where a video belongs. The video itself lives in VideoHost, above the panes, so it is never torn down by switching tabs.
+export const VideoSlotView = ({ path, pane }: { path: string; pane: string }): React.JSX.Element => {
+  const el = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => (el.current === null ? undefined : claimSlot({ key: pane, path, el: el.current })), [path, pane])
+  return <div ref={el} className="video-slot" />
+}
+
+const VideoFrame = ({ path, el }: { path: string; el: HTMLElement | null }): React.JSX.Element => {
+  const [box, setBox] = useState<DOMRect | null>(null)
+  useLayoutEffect(() => {
+    if (el === null) return setBox(null)
+    const place = (): void => setBox(el.getBoundingClientRect())
+    place()
+    const ro = new ResizeObserver(place)
+    ro.observe(el)
+    window.addEventListener('resize', place)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', place)
+    }
+  }, [el])
+  const docked = el !== null && box !== null
+  return (
+    <div className={`video-frame ${docked ? '' : 'mini'}`} style={docked ? { left: box.left, top: box.top, width: box.width, height: box.height } : undefined}>
+      <VideoView path={path} mini={!docked && el === null} />
+    </div>
+  )
+}
+
+export const VideoHost = (): React.JSX.Element => {
+  const slots = usePlayer((s) => s.slots)
+  const mini = usePlayer((s) => s.mini)
+  const paths = [...new Set([...slots.map((s) => s.path), ...(mini === null ? [] : [mini])])]
+  return <>{paths.map((path) => <VideoFrame key={path} path={path} el={slots.find((s) => s.path === path)?.el ?? null} />)}</>
+}
+
+const VideoView = ({ path, mini }: { path: string; mini: boolean }): React.JSX.Element => {
   const video = useRef<HTMLVideoElement>(null)
   const wrap = useRef<HTMLDivElement>(null)
   const pending = useRef<number | null>(null)
+  const kept = useRef(0)
   const seek = usePlayer((s) => s.seek)
   const subtitles = useSubtitles(path)
   const [playing, setPlaying] = useState(false)
@@ -119,6 +166,7 @@ export const VideoView = ({ path }: { path: string }): React.JSX.Element => {
   const [captions, setCaptions] = useState(true)
   const [idle, setIdle] = useState(false)
   const [failed, setFailed] = useState(false)
+  const chain = usePlayer((s) => s.chain)
 
   useEffect(() => {
     const el = video.current
@@ -126,7 +174,7 @@ export const VideoView = ({ path }: { path: string }): React.JSX.Element => {
     setFailed(false)
     const release = registerVideo(path, el)
     return () => {
-      savePosition(path, el.duration > 0 && el.currentTime > el.duration - 5 ? 0 : el.currentTime)
+      savePosition(path, placeIn(el))
       release()
     }
   }, [path])
@@ -255,18 +303,37 @@ export const VideoView = ({ path }: { path: string }): React.JSX.Element => {
         onClick={toggle}
         onDoubleClick={fullscreen}
         onPlay={() => setPlaying(true)}
-        onPause={() => setPlaying(false)}
-        onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
+        onPause={(e) => {
+          setPlaying(false)
+          savePosition(path, placeIn(e.currentTarget))
+        }}
+        onTimeUpdate={(e) => {
+          const now = e.currentTarget.currentTime
+          setTime(now)
+          // NOTE: written every few seconds, so the place is remembered even when the app is quit with the video still open
+          if (Math.abs(now - kept.current) > 5) {
+            kept.current = now
+            savePosition(path, placeIn(e.currentTarget))
+          }
+        }}
         onDurationChange={(e) => setDuration(Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0)}
         onLoadedMetadata={(e) => {
           const start = pending.current ?? savedPosition(path)
           pending.current = null
           if (start > 0) e.currentTarget.currentTime = start
         }}
+        onEnded={() => videoEnded(path)}
         onError={() => setFailed(true)}
       >
         {subtitles !== null && <track kind="subtitles" src={subtitles} default />}
       </video>
+      {mini && (
+        <div className="mini-head">
+          <span>{stem(path)}</span>
+          <button className="vc-btn" title="Back to the full view" onClick={() => void openFile(path)}><Maximize2 size={14} /></button>
+          <button className="vc-btn" title="Close" onClick={closeMini}><X size={15} /></button>
+        </div>
+      )}
       {!playing && <button className="video-big-play" onClick={toggle}><Play size={30} fill="currentColor" /></button>}
       <div className="video-controls" onClick={(e) => e.stopPropagation()}>
         <Scrubber value={time} max={duration} onSeek={jump} />
@@ -278,6 +345,7 @@ export const VideoView = ({ path }: { path: string }): React.JSX.Element => {
           <div className="spacer" />
           <button className="vc-btn text" title={`Stamp this moment into your note (${isMac ? '⌘⇧T' : 'Ctrl Shift T'})`} onClick={stampTime}><Stamp size={15} /></button>
           <button className="vc-btn text" title="Speed (< and >)" onClick={(e) => rateMenu(e, rate, speed)}>{rate}×</button>
+          <button className={`vc-btn wide ${chain ? 'on' : ''}`} title="Play the next video in this folder when this one ends" onClick={() => usePlayer.setState({ chain: !chain })}><ListVideo size={16} /></button>
           {subtitles !== null && <button className={`vc-btn ${captions ? 'on' : ''}`} title="Subtitles (C)" onClick={() => setCaptions(!captions)}><Captions size={16} /></button>}
           <button className="vc-btn" title="Mute (M)" onClick={mute}>{muted || volume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}</button>
           <input className="vc-volume" type="range" min={0} max={1} step={0.02} value={muted ? 0 : volume} onChange={(e) => loud(Number(e.target.value))} />
@@ -353,7 +421,72 @@ const Waveform = ({ path, value, max, onSeek }: { path: string; value: number; m
   )
 }
 
+const useTags = (path: string | null): Tags | null => {
+  const [tags, setTags] = useState<Tags | null>(null)
+  useEffect(() => {
+    let alive = true
+    setTags(null)
+    if (path !== null) void readTags(path).then((t) => alive && setTags(t))
+    return () => {
+      alive = false
+    }
+  }, [path])
+  return tags
+}
+
+const VISUALISER = 'sandox.visualiser'
+
+// Bars around the cover that follow the sound.
+const Visualiser = (): React.JSX.Element => {
+  const canvas = useRef<HTMLCanvasElement>(null)
+  useEffect(() => {
+    const c = canvas.current
+    const ctx = c?.getContext('2d') ?? null
+    if (c === null || ctx === null) return
+    const node = spectrum()
+    const levels = new Uint8Array(node.frequencyBinCount)
+    const ratio = window.devicePixelRatio || 1
+    const size = c.clientWidth
+    c.width = size * ratio
+    c.height = size * ratio
+    ctx.scale(ratio, ratio)
+    const style = getComputedStyle(c)
+    const [from, to] = [style.getPropertyValue('--accent').trim(), style.getPropertyValue('--accent-text').trim()]
+    const paint = ctx.createLinearGradient(0, 0, size, size)
+    paint.addColorStop(0, from)
+    paint.addColorStop(1, to)
+    const bars = 96
+    let frame = 0
+    const draw = (): void => {
+      node.getByteFrequencyData(levels)
+      ctx.clearRect(0, 0, size, size)
+      ctx.strokeStyle = paint
+      ctx.lineWidth = 2.6
+      ctx.lineCap = 'round'
+      const inner = size / 2 - 44
+      for (let i = 0; i < bars; i++) {
+        // The two halves mirror each other, so the ring has no seam between its lowest and its highest note.
+        const half = i < bars / 2 ? i : bars - 1 - i
+        const level = (levels[Math.floor(2 + half ** 1.25 * 0.9)] ?? 0) / 255
+        const angle = (i / bars) * Math.PI * 2 + Math.PI / 2
+        const outer = inner + 3 + level ** 1.6 * 38
+        ctx.globalAlpha = 0.3 + level * 0.7
+        ctx.beginPath()
+        ctx.moveTo(size / 2 + Math.cos(angle) * inner, size / 2 + Math.sin(angle) * inner)
+        ctx.lineTo(size / 2 + Math.cos(angle) * outer, size / 2 + Math.sin(angle) * outer)
+        ctx.stroke()
+      }
+      frame = requestAnimationFrame(draw)
+    }
+    draw()
+    return () => cancelAnimationFrame(frame)
+  }, [])
+  return <canvas ref={canvas} className="visualiser" />
+}
+
 export const AudioView = ({ path }: { path: string }): React.JSX.Element => {
+  const tags = useTags(path)
+  const [visual, setVisual] = useState(() => localStorage.getItem(VISUALISER) !== 'off')
   const player = usePlayer()
   const meta = useStore((s) => s.meta[path])
   const mine = player.path === path
@@ -365,10 +498,15 @@ export const AudioView = ({ path }: { path: string }): React.JSX.Element => {
   }
   return (
     <div className="audio-view">
+      {tags?.cover != null && <div className="audio-glow" style={{ backgroundImage: `url("${tags.cover}")` }} />}
       <div className="audio-card">
-        <div className={`audio-disc ${mine && player.playing ? 'spin' : ''}`}><Music2 size={30} strokeWidth={1.5} /></div>
-        <h2>{stem(path)}</h2>
-        <p className="muted">{[dirName(path) === '' ? null : dirName(path), extOf(path).toUpperCase(), meta === undefined ? null : formatSize(meta.size)].filter((x) => x !== null).join(' · ')}</p>
+        <div className="audio-stage">
+          {visual && mine && player.playing && <Visualiser />}
+          <div className={`audio-disc ${mine && player.playing ? 'live' : ''}`}>{tags?.cover != null ? <img src={tags.cover} alt="" /> : <Music2 size={44} strokeWidth={1.3} />}</div>
+        </div>
+        <h2>{tags?.title ?? stem(path)}</h2>
+        {(tags?.artist != null || tags?.album != null) && <p className="audio-by">{[tags.artist, tags.album].filter((x) => x !== null).join(' — ')}</p>}
+        <p className="muted small">{[dirName(path) === '' ? null : dirName(path), extOf(path).toUpperCase(), meta === undefined ? null : formatSize(meta.size)].filter((x) => x !== null).join(' · ')}</p>
         <Waveform path={path} value={time} max={duration} onSeek={seek} />
         <div className="audio-times"><span>{formatTime(time)}</span><span>{duration > 0 ? formatTime(duration) : '–:––'}</span></div>
         <div className="audio-transport">
@@ -382,8 +520,13 @@ export const AudioView = ({ path }: { path: string }): React.JSX.Element => {
         </div>
         <div className="audio-extras">
           <button className="chip" title="Speed" onClick={(e) => rateMenu(e, player.rate, setRate)}>{player.rate}×</button>
+          <button className={`chip ${player.shuffle ? 'on' : ''}`} title="Shuffle this folder" onClick={toggleShuffle} disabled={!mine}><Shuffle size={13} /></button>
           <button className={`chip ${player.repeat ? 'on' : ''}`} title="Repeat this track" onClick={toggleRepeat}><Repeat size={13} /></button>
           <button className="chip" title="Stamp this moment into your note" onClick={stampTime} disabled={!mine}><Stamp size={13} /> Stamp</button>
+          <button className={`chip ${visual ? 'on' : ''}`} title="Visualiser" onClick={() => {
+            localStorage.setItem(VISUALISER, visual ? 'off' : 'on')
+            setVisual(!visual)
+          }}><AudioLines size={13} /></button>
           <div className="spacer" />
           <Volume2 size={14} className="muted" />
           <input className="vc-volume" type="range" min={0} max={1} step={0.02} value={player.volume} onChange={(e) => setVolume(Number(e.target.value))} />
@@ -409,13 +552,15 @@ export const NowPlaying = (): React.JSX.Element | null => {
   const playing = usePlayer((s) => s.playing)
   const time = usePlayer((s) => s.time)
   const duration = usePlayer((s) => s.duration)
+  const tags = useTags(path)
   if (path === null) return null
   return (
     <div className="now-playing">
+      {tags?.cover != null && <img className="np-cover" src={tags.cover} alt="" onClick={() => void openFile(path)} />}
       <div className="np-bar"><i style={{ width: `${duration > 0 ? (time / duration) * 100 : 0}%` }} /></div>
       <button className="np-play" title="Play or pause" onClick={toggleAudio}>{playing ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}</button>
       <button className="np-title" title={path} onClick={() => void openFile(path)}>
-        <span>{stem(path)}</span>
+        <span>{tags?.title ?? stem(path)}</span>
         <em>{formatTime(time)}{duration > 0 ? ` / ${formatTime(duration)}` : ''}</em>
       </button>
       <button className="icon-btn tiny" title="Next" onClick={nextTrack}><SkipForward size={13} /></button>

@@ -1,9 +1,12 @@
-import { mkdir, readFile, stat } from 'node:fs/promises'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
-import { baseName, kindOf } from '@shared/files'
-import { atomicWrite, VaultIndex } from './indexer'
+import { baseName, kindOf, withNoteExt } from '@shared/files'
+import { version } from '../../package.json'
+import { DocStore } from './docs'
+import { History } from './history'
+import { isIgnored, VaultIndex } from './indexer'
 
 // A Model Context Protocol server over stdio, so any assistant that speaks MCP can search, read and follow links in a vault.
 // Usage: node mcp.js <vault folder> [--write]
@@ -42,6 +45,21 @@ export const createServer = (root: string, allowWrite: boolean): { tools: Tool[]
     const full = resolve(index.root, rel)
     if (full !== index.root && !full.startsWith(index.root + sep)) throw new Error('Path escapes the vault: ' + rel)
     return full
+  }
+
+  const docs = new DocStore(inVault, new History(index.root))
+
+  // NOTE: what an assistant writes may come from a page it was told to read. It may only make notes: never a script or a setting that another program would run, and never through a shortcut that leads out of the vault.
+  const safeToWrite = async (path: string): Promise<void> => {
+    if (kindOf(path) !== 'markdown') throw new Error('Only Markdown notes (.md) can be written')
+    if (path.split('/').some(isIgnored)) throw new Error('Hidden folders cannot be written to')
+    const home = await realpath(index.root)
+    for (let dir = dirname(inVault(path)); dir.startsWith(index.root); dir = dirname(dir)) {
+      const real = await realpath(dir).catch(() => null)
+      if (real === null) continue
+      if (real !== home && !real.startsWith(home + sep)) throw new Error('Path escapes the vault: ' + path)
+      return
+    }
   }
 
   const locate = (name: string): string => {
@@ -87,22 +105,18 @@ export const createServer = (root: string, allowWrite: boolean): { tools: Tool[]
     },
     {
       name: 'search',
-      description: 'Full-text search across notes, transcripts, code and data files. Every word must appear on the same line. A query that starts with # finds notes carrying that tag. Returns path, line number and the matching line.',
+      description: 'Full-text search across notes, transcripts, code, data files and the PDFs the app has read, best match first. A file must contain every word. Use "quotes" for an exact phrase, -word to exclude, #tag for a tag, path:folder and type:pdf (or note, video, audio, csv…) to narrow. Returns path, line number (or page) and the matching line.',
       inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number', description: 'Maximum hits, default 40' } }, required: ['query'] },
       run: async (args) => {
         const query = str(args.query).trim()
         const limit = Math.min(200, Math.max(1, num(args.limit, 40)))
         const words = query.split(/\s+/).filter((w) => w !== '')
-        let hits = index.search(query, limit)
-        if (hits.length === 0 && words.length > 1) {
-          const rest = words.slice(1).map((w) => w.toLowerCase())
-          hits = index.search(words[0] as string, 5000).filter((h) => rest.every((w) => h.text.toLowerCase().includes(w))).slice(0, limit)
-        }
+        const hits = index.search(query, limit)
         const names = index.files.filter((f) => words.every((w) => f.toLowerCase().includes(w.toLowerCase()))).slice(0, 10)
         if (hits.length === 0 && names.length === 0) return 'No matches for "' + query + '".'
         return [
           ...(names.length > 0 ? ['Files whose name matches:', ...names.map((f) => '- ' + describe(f)), ''] : []),
-          ...(hits.length > 0 ? ['Matching lines:', ...hits.map((h) => h.path + ':' + h.line + ': ' + h.text)] : [])
+          ...(hits.length > 0 ? ['Matching lines:', ...hits.map((h) => h.path + (h.page === undefined ? ':' + h.line : '#page=' + h.page) + ': ' + h.text)] : [])
         ].join('\n')
       }
     },
@@ -124,7 +138,7 @@ export const createServer = (root: string, allowWrite: boolean): { tools: Tool[]
         const offset = Math.max(0, num(args.offset, 0))
         const head = '# ' + path + '\n\n'
         if (kind === 'pdf') {
-          const pages = await pdfPages(inVault(path))
+          const pages = index.pdfPages(path) ?? (await pdfPages(inVault(path)))
           const page = num(args.page, 0)
           if (page > 0) return head + 'Page ' + page + ' of ' + pages.length + '\n\n' + (pages[page - 1] ?? 'There is no such page.')
           return head + slice(pages.map((p, i) => '--- page ' + (i + 1) + ' ---\n' + p).join('\n\n'), offset, MAX_READ)
@@ -218,11 +232,10 @@ export const createServer = (root: string, allowWrite: boolean): { tools: Tool[]
       run: async (args) => {
         const given = str(args.path).trim().replace(/^\/+/, '')
         if (given === '') throw new Error('A path is required')
-        const path = /\.[a-z0-9]{1,8}$/i.test(given) ? given : given + '.md'
-        const full = inVault(path)
-        if (await stat(full).then(() => true, () => false)) throw new Error(path + ' already exists. Use append_to_note to add to it.')
-        await mkdir(dirname(full), { recursive: true })
-        await atomicWrite(full, str(args.content))
+        const path = withNoteExt(given)
+        inVault(path)
+        await safeToWrite(path)
+        if (!(await docs.create(path, str(args.content)))) throw new Error(path + ' already exists. Use append_to_note to add to it.')
         return 'Created ' + path
       }
     },
@@ -234,9 +247,8 @@ export const createServer = (root: string, allowWrite: boolean): { tools: Tool[]
       run: async (args) => {
         const path = locate(str(args.path))
         if (kindOf(path) !== 'markdown') throw new Error('Only Markdown notes can be appended to')
-        const full = inVault(path)
-        const current = await readFile(full, 'utf8')
-        await atomicWrite(full, current.replace(/\n*$/, '') + '\n\n' + str(args.text).trim() + '\n')
+        await safeToWrite(path)
+        await docs.update(path, (current) => current.replace(/\n+$/, '') + '\n\n' + str(args.text).trim() + '\n')
         return 'Appended to ' + path
       }
     }
@@ -251,7 +263,7 @@ export const createServer = (root: string, allowWrite: boolean): { tools: Tool[]
       return reply({
         protocolVersion: PROTOCOLS.includes(wanted) ? wanted : PROTOCOLS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'sandox', version: '0.5.0' },
+        serverInfo: { name: 'sandox', version },
         instructions: 'This is a personal knowledge vault of notes, PDFs, video and audio. Call overview first, search to find things, read to open them, and links to follow connections. Cite files by path, with #page=N for PDFs and #t=MM:SS for media.'
       })
     }

@@ -14,6 +14,8 @@ export interface Settings {
   theme: ThemeMode
   appIcon: AppIconId
   editorFontSize: number
+  livePreview: boolean
+  attachments: string
   recentVaults: string[]
   lastVault: string | null
 }
@@ -22,12 +24,50 @@ export interface SettingsPatch {
   theme?: ThemeMode
   appIcon?: AppIconId
   editorFontSize?: number
+  livePreview?: boolean
+  attachments?: string
 }
 
 export interface SearchHit {
   path: string
   line: number
   text: string
+  page?: number
+}
+
+export interface Passage {
+  path: string
+  locator: string | null
+  text: string
+  score: number
+}
+
+export interface Mention {
+  path: string
+  line: number
+  column: number
+  match: string
+  text: string
+}
+
+export interface NoteVersion {
+  at: number
+  size: number
+}
+
+export interface BrainStatus {
+  available: boolean
+  reason: string | null
+}
+
+export type BrainEvent =
+  | { id: number; type: 'text'; text: string }
+  | { id: number; type: 'done' }
+  | { id: number; type: 'error'; message: string }
+
+export interface AskReply {
+  sources: Passage[]
+  coverage: { used: number; total: number } | null
 }
 
 export interface TaskItem {
@@ -58,14 +98,21 @@ export interface Snapshot {
   meta: FileMeta[]
 }
 
+// `version` identifies the exact text that was read, so a later save can tell whether the file has changed since.
 export interface DocFile {
   content: string
-  mtime: number
+  version: string
+  readOnly: boolean
 }
 
 export interface WriteResult {
-  mtime: number
+  version: string
   conflict: string | null
+}
+
+export interface NoteUpdate {
+  note: NoteIndexEntry | null
+  meta: FileMeta
 }
 
 export type EdgeType = 'link' | 'embed' | 'transcript'
@@ -131,11 +178,20 @@ export interface SandoxApi {
     open(): Promise<VaultInfo | null>
     create(): Promise<VaultInfo | null>
     load(root: string): Promise<VaultInfo>
-    snapshot(): Promise<Snapshot>
+    snapshot(rescan?: boolean): Promise<Snapshot>
     readText(path: string): Promise<string>
     readDoc(path: string): Promise<DocFile>
     readBinary(path: string): Promise<Uint8Array>
-    writeText(path: string, content: string, baseMtime?: number): Promise<WriteResult>
+    writeText(path: string, content: string, base?: string, keep?: boolean): Promise<WriteResult>
+    createText(path: string, content: string): Promise<boolean>
+    entry(path: string): Promise<NoteUpdate | null>
+    versions(path: string): Promise<NoteVersion[]>
+    readVersion(path: string, at: number): Promise<string>
+    mentions(path: string): Promise<Mention[]>
+    unreadPdfs(): Promise<string[]>
+    pdfPages(path: string): Promise<string[] | null>
+    keepPdfPages(path: string, pages: string[]): Promise<void>
+    attach(name: string, bytes: Uint8Array): Promise<string>
     mkdir(path: string): Promise<void>
     rename(from: string, to: string): Promise<string[]>
     trash(path: string): Promise<void>
@@ -158,7 +214,14 @@ export interface SandoxApi {
     engine(): Promise<string | null>
     compile(path: string): Promise<TexResult>
   }
+  brain: {
+    status(): Promise<BrainStatus>
+    ask(id: number, question: string, only: string | null, history: { question: string; answer: string }[]): Promise<AskReply>
+    stop(id: number): Promise<void>
+    onEvent(listener: (event: BrainEvent) => void): () => void
+  }
   openUrl(url: string): Promise<void>
+  onCommand(listener: (id: string) => void): () => void
   mcpConfig(): Promise<McpConfig | null>
-  onFlush(listener: () => Promise<void>): () => void
+  onFlush(listener: () => Promise<string[]>): () => void
 }

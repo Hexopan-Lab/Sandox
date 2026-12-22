@@ -1,4 +1,4 @@
-import { editText, ensureDoc, refreshVault } from '../store'
+import { editText, ensureDoc, saveNow } from '../store'
 
 export const INBOX = 'Inbox.md'
 
@@ -22,5 +22,5 @@ export const captureToInbox = async (text: string, todo: boolean): Promise<void>
     const inList = /^(- |  )/.test(body.split('\n').pop() ?? '')
     return `${body}${inList ? '\n' : '\n\n'}${entry}\n`
   })
-  await refreshVault()
+  if (!(await saveNow(INBOX))) throw new Error('Your Inbox could not be saved yet. The text is kept in the open note.')
 }

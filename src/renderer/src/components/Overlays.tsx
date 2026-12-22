@@ -1,10 +1,12 @@
-import { Bot, Copy, Keyboard, Monitor, Moon, Palette, Share2, Sun, X } from 'lucide-react'
+import { Bot, Copy, Keyboard, Monitor, Moon, Palette, PenLine, Share2, Sun, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { McpConfig } from '@shared/types'
+import { version } from '../../../../package.json'
 import { APP_ICONS } from '@shared/appIcons'
 import { THEMES, type Theme } from '@shared/themes'
 import { APP_ICON_URLS } from '../lib/appIcons'
 import { COMMANDS, isMac, keysOf } from '../lib/commands'
+import { MARKDOWN_SHORTCUTS } from '../lib/editorCommands'
 import { reportError, toast, updateSettings, useStore } from '../store'
 
 const Modal = ({ children, onClose, className = '' }: { children: React.ReactNode; onClose: () => void; className?: string }): React.JSX.Element => (
@@ -81,7 +83,7 @@ export const SettingsModal = (): React.JSX.Element | null => {
   const open = useStore((s) => s.settingsOpen)
   const settings = useStore((s) => s.settings)
   const vault = useStore((s) => s.vault)
-  const [tab, setTab] = useState<'appearance' | 'keys' | 'assistants'>('appearance')
+  const [tab, setTab] = useState<'appearance' | 'writing' | 'keys' | 'assistants'>('appearance')
   if (!open || settings === null) return null
   const close = (): void => useStore.setState({ settingsOpen: false })
   return (
@@ -89,14 +91,38 @@ export const SettingsModal = (): React.JSX.Element | null => {
       <div className="settings-nav">
         <div className="settings-title">Settings</div>
         <button className={tab === 'appearance' ? 'on' : ''} onClick={() => setTab('appearance')}><Palette size={15} /> Appearance</button>
+        <button className={tab === 'writing' ? 'on' : ''} onClick={() => setTab('writing')}><PenLine size={15} /> Writing</button>
         <button className={tab === 'keys' ? 'on' : ''} onClick={() => setTab('keys')}><Keyboard size={15} /> Shortcuts</button>
         <button className={tab === 'assistants' ? 'on' : ''} onClick={() => setTab('assistants')}><Bot size={15} /> Assistants</button>
         <div className="spacer" />
         {vault !== null && <div className="settings-vault muted small" title={vault.root}>Vault: {vault.root}</div>}
+        <div className="settings-vault muted small">Version {version}</div>
       </div>
       <div className="settings-body">
         <button className="icon-btn settings-close" onClick={close}><X size={16} /></button>
-        {tab === 'assistants' ? <AssistantSettings /> : tab === 'keys' ? (
+        {tab === 'assistants' ? <AssistantSettings /> : tab === 'writing' ? (
+          <>
+            <h2>Writing</h2>
+            <label className="check-row">
+              <input type="checkbox" checked={settings.livePreview} onChange={(e) => void updateSettings({ livePreview: e.target.checked })} />
+              <span>
+                Live preview
+                <br />
+                <span className="muted">Shows headings, links, tasks, images, tables and maths as they will read while you write. The part under the cursor turns back into Markdown.</span>
+              </span>
+            </label>
+            <div className="field-title">Folder for pasted pictures and dropped files</div>
+            <input
+              className="text-input narrow"
+              defaultValue={settings.attachments}
+              placeholder="Vault root"
+              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+              onBlur={(e) => void updateSettings({ attachments: e.target.value.trim() }).catch(reportError)}
+            />
+            <div className="field-title">Editor font size · {settings.editorFontSize}px</div>
+            <input type="range" min={12} max={22} step={0.5} value={settings.editorFontSize} onChange={(e) => void updateSettings({ editorFontSize: Number(e.target.value) })} />
+          </>
+        ) : tab === 'keys' ? (
           <>
             <h2>Shortcuts</h2>
             <p className="muted">Every command is also in the palette: press {isMac ? '⌘K' : 'Ctrl K'} and type its name.</p>
@@ -104,6 +130,14 @@ export const SettingsModal = (): React.JSX.Element | null => {
               {[...COMMANDS.filter((c) => c.key !== undefined).map((c) => [keysOf(c) ?? '', c.title]), [`${isMac ? '⌘' : 'Ctrl '}1 – 9`, 'Go to tab'], [`${isMac ? '⌘' : 'Ctrl '}click`, 'Open a file or link beside']].map(([k, v]) => (
                 <div key={v} className="shortcut"><kbd>{k}</kbd><span>{v}</span></div>
               ))}
+            </div>
+            <div className="field-title">While writing a note</div>
+            <div className="shortcuts">
+              {MARKDOWN_SHORTCUTS.map(([k, v]) => (
+                <div key={v} className="shortcut"><kbd>{isMac ? `⌘${k}` : `Ctrl ${k.replace('⇧', 'Shift ').replace('⌥', 'Alt ')}`}</kbd><span>{v}</span></div>
+              ))}
+              <div className="shortcut"><kbd>/</kbd><span>Insert a heading, table, callout…</span></div>
+              <div className="shortcut"><kbd>[[</kbd><span>Link to a file, or # for a heading in it</span></div>
             </div>
             <div className="field-title">While a video has focus</div>
             <div className="shortcuts">
@@ -141,8 +175,6 @@ export const SettingsModal = (): React.JSX.Element | null => {
                 </button>
               ))}
             </div>
-            <div className="field-title">Editor font size · {settings.editorFontSize}px</div>
-            <input type="range" min={12} max={22} step={0.5} value={settings.editorFontSize} onChange={(e) => void updateSettings({ editorFontSize: Number(e.target.value) })} />
           </>
         )}
       </div>

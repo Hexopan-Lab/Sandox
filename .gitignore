@@ -4,6 +4,7 @@ node_modules/
 # build output
 out/
 dist/
+build/brain/
 *.tsbuildinfo
 
 # logs

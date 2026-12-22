@@ -1,18 +1,19 @@
-import { CornerDownLeft, FilePlus, Hash, Search, TerminalSquare, TextSearch } from 'lucide-react'
+import { CornerDownLeft, FilePlus, Hash, Search, Sparkles, TerminalSquare, TextSearch } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { SearchHit } from '@shared/types'
 import { available, isMac, keysOf } from '../lib/commands'
-import { baseName, dirName, fuzzyScore, kindOf, stem } from '../lib/files'
-import { openByUser } from '../lib/links'
-import { openFile, refreshVault, reportError, setUi, useStore } from '../store'
-import { revealLine } from './Editor'
-import { FileIcon } from './Sidebar'
+import { askVault } from '../lib/ask'
+import { baseName, dirName, fuzzyScore, kindOf, stem, withNoteExt } from '../lib/files'
+import { openByUser, openHit } from '../lib/links'
+import { openFile, refreshVault, reportError, setUi, starterText, useStore } from '../store'
+import { FileIcon, Highlight } from './Sidebar'
 
 interface Item {
   id: string
   section: string
   icon: React.JSX.Element
   title: string
+  marked?: boolean
   detail?: string
   hint?: string
   path?: string
@@ -22,12 +23,9 @@ interface Item {
 const labelOf = (path: string): string => (kindOf(path) === 'markdown' ? stem(path) : baseName(path))
 
 const createNote = async (name: string): Promise<void> => {
-  const path = /\.[a-z0-9]{1,6}$/i.test(name) ? name : `${name}.md`
+  const path = withNoteExt(name)
   try {
-    if (!(await window.sandox.vault.exists(path))) {
-      await window.sandox.vault.writeText(path, kindOf(path) === 'markdown' ? `# ${stem(path)}\n\n` : '')
-      await refreshVault()
-    }
+    if (await window.sandox.vault.createText(path, starterText(path))) await refreshVault()
     await openFile(path)
   } catch (err) {
     reportError(err)
@@ -115,16 +113,30 @@ export const Palette = (): React.JSX.Element | null => {
         section: 'Inside files',
         icon: <TextSearch size={15} />,
         title: h.text,
-        detail: `${labelOf(h.path)} · line ${h.line}`,
+        marked: true,
+        detail: `${labelOf(h.path)} · ${h.page === undefined ? `line ${h.line}` : `page ${h.page}`}`,
         path: h.path,
-        run: (beside) => void openFile(h.path, { side: beside }).then(() => window.setTimeout(() => revealLine(h.path, h.line - 1), 60))
+        run: (beside) => void openHit(h, beside)
       }))
     const exact = files.some((f) => labelOf(f).toLowerCase() === term.toLowerCase())
+    const ask: Item = {
+      id: 'ask',
+      section: 'Ask',
+      icon: <Sparkles size={15} />,
+      title: `Ask: ${term}`,
+      run: () => {
+        setUi({ ask: true, focus: false })
+        void askVault(term, null)
+      }
+    }
+    // Something that reads like a question goes straight to Ask; a name goes to files.
+    const question = /[?؟]$/.test(term) || (/^(who|what|when|where|why|how|which|is|are|does|did|can)\b/i.test(term) && term.split(/\s+/).length > 2)
     const extra: Item[] = [
+      ...(question || term.split(/\s+/).length < 2 ? [] : [ask]),
       ...(exact ? [] : [{ id: 'create', section: 'Actions', icon: <FilePlus size={15} />, title: `Create note “${term}”`, run: () => void createNote(term) }]),
       { id: 'search', section: 'Actions', icon: <Search size={15} />, title: `Search all files for “${term}”`, run: () => setUi({ leftPanel: 'search', searchQuery: term, focus: false }) }
     ]
-    return [...matched, ...commands.slice(0, 5), ...content, ...extra]
+    return [...(question ? [ask] : []), ...matched, ...content, ...commands.slice(0, 5), ...extra]
   }, [palette, mode, term, files, recent, hits, index])
 
   useEffect(() => {
@@ -174,7 +186,7 @@ export const Palette = (): React.JSX.Element | null => {
               {item.section !== items[i - 1]?.section && <div className="palette-section">{item.section}</div>}
               <div className={`palette-item ${i === sel ? 'selected' : ''}`} onMouseMove={() => sel !== i && setSel(i)} onClick={(e) => run(item, e.metaKey || e.ctrlKey)}>
                 {item.icon}
-                <span className="palette-title">{item.title}</span>
+                <span className="palette-title" dir="auto">{item.marked === true ? <Highlight text={item.title} query={term} /> : item.title}</span>
                 {item.detail !== undefined && item.detail !== '' && <span className="palette-detail">{item.detail}</span>}
                 {item.hint !== undefined && <kbd>{item.hint}</kbd>}
                 {i === sel && item.hint === undefined && <CornerDownLeft size={13} className="palette-enter" />}

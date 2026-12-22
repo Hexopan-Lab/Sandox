@@ -1,9 +1,12 @@
 import { ArrowUpRight, Link2 } from 'lucide-react'
-import { useDeferredValue, useEffect, useMemo, useRef, type MouseEvent } from 'react'
-import { parseTarget, resolveLink, stem } from '../lib/files'
-import { openByUser, openTarget } from '../lib/links'
-import { renderMarkdown, sectionOf, splitFrontmatter, toggleTask } from '../lib/markdown'
-import { readForContext, setContent, setUi, useStore, type MdMode } from '../store'
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, type MouseEvent } from 'react'
+import { toggleTaskAt } from '@shared/tasks'
+import { fillEmbeds, followElement } from '../lib/embeds'
+import { resolveLink, stem } from '../lib/files'
+import { openByUser } from '../lib/links'
+import { renderMarkdown, splitFrontmatter } from '../lib/markdown'
+import { patchHtml } from '../lib/patch'
+import { setContent, useStore, type MdMode } from '../store'
 import { Editor } from './Editor'
 
 const formatValue = (v: unknown): string =>
@@ -28,59 +31,41 @@ const Properties = ({ data }: { data: Record<string, unknown> }): React.JSX.Elem
 
 export const Preview = ({ path, content }: { path: string; content: string }): React.JSX.Element => {
   const files = useStore((s) => s.files)
-  const rev = useStore((s) => Object.values(s.revisions).reduce((a, b) => a + b, 0))
+  const revs = useStore((s) => s.revisions)
   const container = useRef<HTMLDivElement>(null)
+  const body = useRef<HTMLDivElement>(null)
   const jump = useStore((s) => s.jump)
   const deferred = useDeferredValue(content)
   const fm = useMemo(() => splitFrontmatter(deferred), [deferred])
+  const html = useMemo(() => {
+    const line = deferred.slice(0, deferred.length - fm.body.length).split('\n').length - 1
+    return renderMarkdown(fm.body, { path, files, revs, line })
+  }, [deferred, fm.body, path, files, revs])
+
+  useLayoutEffect(() => {
+    if (body.current === null) return
+    patchHtml(body.current, html)
+    return fillEmbeds(body.current, path)
+  }, [html, path])
 
   useEffect(() => {
     if (jump === null || jump.path !== path || jump.heading === undefined) return
-    container.current?.querySelectorAll('.md-body :is(h1, h2, h3, h4, h5, h6)')[jump.heading]?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+    const headings = [...(body.current?.querySelectorAll(':is(h1, h2, h3, h4, h5, h6)') ?? [])].filter((h) => h.closest('.embed-note, .callout') === null)
+    headings[jump.heading]?.scrollIntoView({ block: 'start', behavior: 'smooth' })
     useStore.setState({ jump: null })
   }, [jump, path])
-  const html = useMemo(() => renderMarkdown(fm.body, { path, files, rev }), [fm.body, path, files, rev])
-
-  useEffect(() => {
-    const root = container.current
-    if (root === null) return
-    let alive = true
-    root.querySelectorAll<HTMLElement>('.embed-note[data-embed]').forEach((el) => {
-      const link = parseTarget(el.dataset.embed ?? '')
-      const resolved = resolveLink(link.file, files, path)
-      if (resolved === null || resolved === path) return
-      readForContext(resolved).then(
-        (src) => {
-          if (!alive || el.querySelector('.embed-body') !== null) return
-          const body = document.createElement('span')
-          body.className = 'embed-body'
-          body.innerHTML = renderMarkdown(sectionOf(splitFrontmatter(src).body, link.heading), { path: resolved, files, rev, embeds: false })
-          body.querySelectorAll('input.task').forEach((box) => box.setAttribute('disabled', ''))
-          el.append(body)
-        },
-        () => undefined
-      )
-    })
-    return () => {
-      alive = false
-    }
-  }, [html, files, path, rev])
 
   const onClick = (e: MouseEvent<HTMLDivElement>): void => {
     const el = e.target as HTMLElement
     if (el instanceof HTMLInputElement && el.classList.contains('task')) {
-      const boxes = [...(container.current?.querySelectorAll('input.task') ?? [])].filter((box) => box.closest('.embed-note') === null)
-      if (boxes.includes(el)) setContent(path, toggleTask(content, boxes.indexOf(el)))
+      if (el.dataset.line !== undefined && content === deferred) setContent(path, toggleTaskAt(content, Number(el.dataset.line)))
+      else e.preventDefault()
       return
     }
     const link = el.closest('a')
     if (link === null) return
     e.preventDefault()
-    if (link.dataset.href !== undefined) void window.sandox.openUrl(link.dataset.href)
-    else if (link.dataset.target !== undefined) void openTarget(link.dataset.target, path)
-    else if (link.dataset.tag !== undefined) {
-      setUi({ leftPanel: 'search', searchQuery: `#${link.dataset.tag}` })
-    }
+    followElement(link, path, e.metaKey || e.ctrlKey)
   }
 
   return (
@@ -88,7 +73,7 @@ export const Preview = ({ path, content }: { path: string; content: string }): R
       <article className="prose" ref={container} onClick={onClick}>
         {fm.error !== null && <div className="callout" data-callout="warning"><div className="callout-title">Invalid frontmatter</div><div className="callout-body">{fm.error}</div></div>}
         {fm.data !== null && <Properties data={fm.data} />}
-        <div className="md-body" dangerouslySetInnerHTML={{ __html: html }} />
+        <div className="md-body" ref={body} />
         <Backlinks path={path} />
       </article>
     </div>
@@ -122,10 +107,11 @@ const Backlinks = ({ path }: { path: string }): React.JSX.Element | null => {
 export const MarkdownView = ({ path, mode }: { path: string; mode: MdMode }): React.JSX.Element => {
   const doc = useStore((s) => s.docs[path])
   const fontSize = useStore((s) => s.settings?.editorFontSize ?? 15)
+  const live = useStore((s) => s.settings?.livePreview ?? true)
   if (doc === undefined) return <div className="empty-pane">Loading…</div>
   const editor = (
     <div className="editor-wrap prose-width">
-      <Editor path={path} kind="markdown" value={doc.content} onChange={(v) => setContent(path, v)} fontSize={fontSize} />
+      <Editor path={path} kind="markdown" value={doc.content} onChange={(v) => setContent(path, v)} fontSize={fontSize} livePreview={live && mode === 'edit'} readOnly={doc.readOnly} />
     </div>
   )
   if (mode === 'edit') return editor

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -60,6 +60,23 @@ describe('MCP server', () => {
     const server = createServer(root, true)
     expect((await call(server, 'read', { path: '../../etc/passwd' })).isError).toBe(true)
     expect((await call(server, 'create_note', { path: '../escape', content: 'x' })).isError).toBe(true)
+  })
+
+  it('writes notes only: no scripts, no hidden folders, no way out through a link', async () => {
+    const server = createServer(root, true)
+    for (const path of ['run.sh', '.git/hooks/pre-commit', '.obsidian/plugins/x/main.js', '.obsidian/note.md', '.envrc'])
+      expect((await call(server, 'create_note', { path, content: 'x' })).isError, path).toBe(true)
+    const outside = await mkdtemp(join(tmpdir(), 'sandox-out-'))
+    await symlink(outside, join(root, 'Shared'))
+    expect((await call(server, 'create_note', { path: 'Shared/x', content: 'x' })).isError).toBe(true)
+    expect(await readdir(outside)).toEqual([])
+    await rm(outside, { recursive: true })
+  })
+
+  it('keeps every addition when an assistant sends several at once', async () => {
+    const server = createServer(root, true)
+    await Promise.all(['one', 'two', 'three', 'four'].map((text) => call(server, 'append_to_note', { path: 'Ideas', text })))
+    expect(await readFile(join(root, 'Ideas.md'), 'utf8')).toContain('one\n\ntwo\n\nthree\n\nfour\n')
   })
 
   it('writes only when started with --write', async () => {

@@ -112,6 +112,74 @@ describe('VaultIndex', () => {
     expect(plan).toEqual([{ path: 'Plan.md', content: '# Plan\n\nBack to [[Ideas]] and [the paper](Papers/attention.pdf). Also [[Sparks]] and [[Missing]].' }])
   })
 
+  it('writes the folder when a bare name would lead to another note', async () => {
+    await put('A/Topic.md', '# A')
+    await put('B/Other.md', '# B')
+    await put('Links.md', 'See [[Other]] and `[[Other]]`.')
+    const index = new VaultIndex(root)
+    const plan = await index.planMove('B/Other.md', 'B/Sub/Topic.md')
+    expect(plan).toEqual([{ path: 'Links.md', content: 'See [[B/Sub/Topic]] and `[[Other]]`.' }])
+  })
+
+  it('ranks files, needs every word and understands filters', async () => {
+    await put('Aardvark.md', 'recurrence once\n'.repeat(400))
+    await put('Recurrence.md', '# Recurrence\n\nWhy recurrence matters for transformers.')
+    const index = new VaultIndex(root)
+    await index.refresh()
+    expect(index.search('recurrence')[0]?.path).toBe('Recurrence.md')
+    expect(new Set(index.search('recurrence').map((h) => h.path)).size).toBe(3)
+    expect(new Set(index.search('transformers recurrence').map((h) => h.path))).toEqual(new Set(['Recurrence.md', 'Media/Lecture.srt']))
+    expect(new Set(index.search('recurrence path:media').map((h) => h.path))).toEqual(new Set(['Media/Lecture.srt']))
+    expect(index.search('recurrence -transformers').every((h) => h.path === 'Aardvark.md')).toBe(true)
+    expect(index.search('"replace recurrence"').map((h) => h.path)).toEqual(['Media/Lecture.srt'])
+  })
+
+  it('searches the pages of a PDF once they have been read, also after a restart', async () => {
+    const index = new VaultIndex(root)
+    await index.refresh()
+    expect(index.unreadPdfs()).toEqual(['Papers/attention.pdf'])
+    expect(index.search('positions')).toEqual([])
+    await index.keepPdfPages('Papers/attention.pdf', ['Title', 'Self-attention relates positions.'])
+    expect(index.search('positions')).toHaveLength(1)
+    const again = new VaultIndex(root)
+    await again.refresh()
+    expect(again.unreadPdfs()).toEqual([])
+    expect(again.search('positions')).toEqual([{ path: 'Papers/attention.pdf', line: 1, page: 2, text: 'Self-attention relates positions.' }])
+  })
+
+  it('finds passages with the place they come from', async () => {
+    await put('Sleep.md', '# Sleep\n\n## Memory\n\nSleep strengthens new memories overnight.\n\n## Light\n\nBlue light delays sleep.')
+    const index = new VaultIndex(root)
+    await index.refresh()
+    expect(index.passages('How are memories strengthened?')[0]).toMatchObject({ path: 'Sleep.md', locator: 'Memory' })
+    expect(index.passages('what replaces recurrence?')[0]).toMatchObject({ path: 'Media/Lecture.mp4', locator: 't=0:01' })
+    expect(index.passages('zebra')).toEqual([])
+  })
+
+  it('finds a note that is named but not linked', async () => {
+    await put('Talk.md', 'We follow the Plan from [[Plan]] here.\nPlanning is not a match.')
+    const index = new VaultIndex(root)
+    await index.refresh()
+    expect(index.mentions('Projects/Plan.md')).toEqual([{ path: 'Talk.md', line: 0, column: 14, match: 'Plan', text: 'We follow the Plan from [[Plan]] here.' }])
+  })
+
+  it('updates a single note without a new scan', async () => {
+    const index = new VaultIndex(root)
+    await index.refresh()
+    await writeFile(join(root, 'Ideas.md'), '# Ideas\n\n[[Plan]]')
+    expect(await index.touch('Ideas.md')).toBe(true)
+    expect(index.note('Ideas.md')?.links).toEqual(['Plan'])
+    expect(index.resolve('Sparks')).toBeNull()
+    expect(await index.touch('New.md')).toBe(false)
+  })
+
+  it('reads tasks with Windows line endings and inside callouts', () => {
+    expect(parseNote('a.md', '- [ ] one\r\n> - [x] two\r\n').tasks).toEqual([
+      { line: 0, text: 'one', done: false },
+      { line: 1, text: 'two', done: true }
+    ])
+  })
+
   it('writes files atomically and leaves no temporary file behind', async () => {
     await atomicWrite(join(root, 'Ideas.md'), 'new')
     expect(await readFile(join(root, 'Ideas.md'), 'utf8')).toBe('new')

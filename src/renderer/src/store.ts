@@ -1,11 +1,14 @@
+import { applyPatch, structuredPatch } from 'diff'
 import { create } from 'zustand'
+import { toggleTaskAt } from '@shared/tasks'
 import type { FileMeta, NoteIndexEntry, Settings, SettingsPatch, TreeNode, VaultInfo } from '@shared/types'
-import { baseName, dirName, flattenFiles, isKnownView, isTextKind, isViewTab, joinPath, kindOf, setAliases } from './lib/files'
+import { baseName, dirName, flattenFiles, isKnownView, isTextKind, isViewTab, joinPath, kindOf, linkNameFor, setAliases, stem, withNoteExt } from './lib/files'
 
 export interface Doc {
   content: string
   saved: string
-  mtime?: number
+  version?: string
+  readOnly?: boolean
 }
 
 export type MdMode = 'edit' | 'split' | 'preview'
@@ -78,6 +81,10 @@ interface State {
   searchQuery: string
   expanded: Record<string, boolean>
   capture: boolean
+  ask: boolean
+  versionsOf: string | null
+  trail: string[]
+  trailAt: number
 }
 
 const initial: State = {
@@ -106,7 +113,11 @@ const initial: State = {
   toasts: [],
   searchQuery: '',
   expanded: {},
-  capture: false
+  capture: false,
+  ask: false,
+  versionsOf: null,
+  trail: [],
+  trailAt: -1
 }
 
 export const useStore = create<State>()(() => initial)
@@ -116,15 +127,17 @@ const get = useStore.getState
 const api = (): typeof window.sandox => window.sandox
 
 const saveTimers = new Map<string, number>()
+const saving = new Map<string, Promise<void>>()
+const failing = new Set<string>()
 let toastId = 0
 
 const sessionKey = (root: string): string => `sandox.session:${root}`
 
 const persistSession = (): void => {
-  const { vault, tabs, active, mdMode, expanded, inspector, leftPanel, side, recent } = get()
+  const { vault, tabs, active, mdMode, expanded, inspector, ask, leftPanel, side, recent } = get()
   if (vault === null) return
   try {
-    localStorage.setItem(sessionKey(vault.root), JSON.stringify({ tabs, active, mdMode, expanded, inspector, leftPanel, side, recent }))
+    localStorage.setItem(sessionKey(vault.root), JSON.stringify({ tabs, active, mdMode, expanded, inspector, ask, leftPanel, side, recent }))
   } catch {
     return
   }
@@ -136,7 +149,16 @@ export const toast = (message: string, tone: Toast['tone'] = 'info'): void => {
   window.setTimeout(() => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), tone === 'error' ? 6000 : 3200)
 }
 
-export const reportError = (err: unknown): void => toast(err instanceof Error ? err.message : String(err), 'error')
+// Errors from the main process arrive wrapped in technical text; this leaves what a person can act on.
+const messageOf = (err: unknown): string => {
+  const text = (err instanceof Error ? err.message : String(err)).replace(/^Error invoking remote method '[^']+': (?:\w*Error: )?/, '')
+  if (/\b(EACCES|EPERM|EROFS)\b/.test(text)) return 'Sandox is not allowed to write there. Check the permissions of the folder.'
+  if (/\bENOSPC\b/.test(text)) return 'The disk is full.'
+  if (/\bENOENT\b/.test(text)) return 'The file or folder is no longer there.'
+  return text
+}
+
+export const reportError = (err: unknown): void => toast(messageOf(err), 'error')
 
 export const askInput = (req: Omit<PromptRequest, 'resolve'>): Promise<string | null> =>
   new Promise((resolve) => set({ prompt: { ...req, resolve } }))
@@ -146,18 +168,66 @@ export const askConfirm = (req: Omit<ConfirmRequest, 'resolve'>): Promise<boolea
 
 export const openMenu = (x: number, y: number, items: MenuItem[]): void => set({ menu: { x, y, items } })
 
-export const refreshVault = async (): Promise<void> => {
-  const { tree, index, meta } = await api().vault.snapshot()
-  const files = flattenFiles(tree)
+const aliasesOf = (index: NoteIndexEntry[]): Record<string, string> => {
   const aliases: Record<string, string> = {}
   for (const entry of index) for (const alias of entry.aliases) aliases[alias.toLowerCase()] ??= entry.path
+  return aliases
+}
+
+const sameList = (a: string[], b: string[]): boolean => a.length === b.length && a.every((v, i) => v === b[i])
+
+let lastScan = 0
+
+// NOTE: lists that did not change keep their identity, so a refresh does not redraw every open note, graph and list
+export const refreshVault = async (rescan = false): Promise<void> => {
+  const root = get().vault?.root
+  const { tree, index, meta } = await api().vault.snapshot(rescan)
+  if (get().vault?.root !== root) return
+  lastScan = Date.now()
+  const { files: oldFiles, index: oldIndex } = get()
+  const known = new Map(oldIndex.map((e) => [e.path, e]))
+  const kept = index.map((e) => {
+    const old = known.get(e.path)
+    return old !== undefined && JSON.stringify(old) === JSON.stringify(e) ? old : e
+  })
+  const nextIndex = kept.length === oldIndex.length && kept.every((e, i) => e === oldIndex[i]) ? oldIndex : kept
+  const found = flattenFiles(tree)
+  const aliases = aliasesOf(nextIndex)
+  const files = sameList(found, oldFiles) && JSON.stringify(aliasesOf(oldIndex)) === JSON.stringify(aliases) ? oldFiles : found
   setAliases(files, aliases)
-  set({ tree, index, files, meta: Object.fromEntries(meta.map((m) => [m.path, m])) })
+  set({ tree, index: nextIndex, files, meta: Object.fromEntries(meta.map((m) => [m.path, m])) })
+}
+
+export const rescanIfStale = async (): Promise<void> => {
+  if (get().vault !== null && Date.now() - lastScan > 60_000) await refreshVault(true)
+}
+
+// Brings the index up to date after one note was saved, without reading the whole vault again.
+const refreshEntry = async (path: string): Promise<void> => {
+  const root = get().vault?.root
+  const update = await api().vault.entry(path)
+  if (get().vault?.root !== root) return
+  if (update === null) return refreshVault()
+  const { index, files, meta } = get()
+  const { note } = update
+  const old = index.find((e) => e.path === path)
+  const patch: Partial<State> = { meta: { ...meta, [path]: update.meta } }
+  if (note !== null && JSON.stringify(old) !== JSON.stringify(note)) {
+    patch.index = index.map((e) => (e.path === path ? note : e))
+    if (!sameList(old?.aliases ?? [], note.aliases)) {
+      patch.files = [...files]
+      setAliases(patch.files, aliasesOf(patch.index))
+    }
+  }
+  set(patch)
 }
 
 export const loadDoc = async (path: string): Promise<void> => {
-  const { content, mtime } = await api().vault.readDoc(path)
-  set((s) => ({ docs: { ...s.docs, [path]: { content, saved: content, mtime } } }))
+  // NOTE: a save that is still on its way must land first, or the text from before it would be read back
+  await saving.get(path)
+  const { content, version, readOnly } = await api().vault.readDoc(path)
+  set((s) => ({ docs: { ...s.docs, [path]: { content, saved: content, version, readOnly } } }))
+  if (readOnly) toast(`${baseName(path)} is not UTF-8 text. It opens read-only so it cannot be damaged.`)
 }
 
 export const enterVault = async (info: VaultInfo): Promise<void> => {
@@ -166,7 +236,7 @@ export const enterVault = async (info: VaultInfo): Promise<void> => {
   try {
     const raw = localStorage.getItem(sessionKey(info.root))
     if (raw !== null) {
-      const saved: Partial<Pick<State, 'tabs' | 'active' | 'mdMode' | 'expanded' | 'inspector' | 'leftPanel' | 'side' | 'recent'>> = JSON.parse(raw)
+      const saved: Partial<Pick<State, 'tabs' | 'active' | 'mdMode' | 'expanded' | 'inspector' | 'ask' | 'leftPanel' | 'side' | 'recent'>> = JSON.parse(raw)
       const files = new Set(get().files)
       const tabs = (saved.tabs ?? []).filter((t) => (isViewTab(t) ? isKnownView(t) : files.has(t)))
       const side = saved.side !== undefined && saved.side !== null && files.has(saved.side) ? saved.side : null
@@ -177,6 +247,7 @@ export const enterVault = async (info: VaultInfo): Promise<void> => {
         mdMode: saved.mdMode ?? 'edit',
         expanded: saved.expanded ?? {},
         inspector: saved.inspector ?? false,
+        ask: saved.ask ?? false,
         leftPanel: saved.leftPanel !== undefined && panels.includes(saved.leftPanel) ? saved.leftPanel : 'files',
         side,
         recent: (saved.recent ?? []).filter((r) => files.has(r))
@@ -190,6 +261,8 @@ export const enterVault = async (info: VaultInfo): Promise<void> => {
     const first = get().files.find((f) => /welcome|readme|index|home/i.test(baseName(f)) && kindOf(f) === 'markdown')
     if (first !== undefined) await openFile(first)
   }
+  const { active } = get()
+  if (active !== null) visit(active)
 }
 
 export const initApp = async (): Promise<void> => {
@@ -208,9 +281,36 @@ export const updateSettings = async (patch: SettingsPatch): Promise<void> => {
   set({ settings: await api().settings.update(patch) })
 }
 
-export const closeVault = (): void => {
+export const closeVault = async (): Promise<void> => {
+  const unsaved = await saveAll()
+  if (
+    unsaved.length > 0 &&
+    !(await askConfirm({ title: 'Some notes are not saved', message: `${unsaved.map(baseName).join(', ')} could not be written to disk. Switching vaults now loses those edits.`, confirm: 'Switch anyway', danger: true }))
+  )
+    return
   persistSession()
+  saveTimers.forEach((timer) => window.clearTimeout(timer))
+  saveTimers.clear()
   set({ ...initial, settings: get().settings })
+}
+
+// Remembers which files were looked at, in order, so Back and Forward work across tabs.
+const visit = (path: string): void =>
+  set((s) => {
+    if (s.trail[s.trailAt] === path) return {}
+    const trail = [...s.trail.slice(0, s.trailAt + 1), path].slice(-60)
+    return { trail, trailAt: trail.length - 1 }
+  })
+
+export const travel = async (direction: 1 | -1): Promise<void> => {
+  const { trail, trailAt, files } = get()
+  for (let at = trailAt + direction; at >= 0 && at < trail.length; at += direction) {
+    const path = trail[at] as string
+    if (!isViewTab(path) && !files.includes(path)) continue
+    set({ trailAt: at })
+    await openFile(path)
+    return
+  }
 }
 
 export const openFile = async (path: string, opts: { side?: boolean } = {}): Promise<void> => {
@@ -220,7 +320,10 @@ export const openFile = async (path: string, opts: { side?: boolean } = {}): Pro
     const previous = get().side
     if (previous !== null && previous !== path) closeSide()
     set({ side: path })
-  } else set({ tabs: tabs.includes(path) ? tabs : [...tabs, path], active: path })
+  } else {
+    set({ tabs: tabs.includes(path) ? tabs : [...tabs, path], active: path })
+    visit(path)
+  }
   if (!isViewTab(path)) set({ recent: [path, ...recent.filter((r) => r !== path)].slice(0, 30) })
   if (!isViewTab(path) && isTextKind(kindOf(path)) && docs[path] === undefined) {
     try {
@@ -238,75 +341,107 @@ export const openFile = async (path: string, opts: { side?: boolean } = {}): Pro
   persistSession()
 }
 
-export const saveNow = async (path: string): Promise<void> => {
-  const timer = saveTimers.get(path)
-  if (timer !== undefined) window.clearTimeout(timer)
-  saveTimers.delete(path)
+const isDirty = (path: string): boolean => {
   const doc = get().docs[path]
-  if (doc === undefined || doc.content === doc.saved) return
+  return doc !== undefined && doc.content !== doc.saved
+}
+
+const writeDoc = async (path: string, keep: boolean): Promise<void> => {
+  const doc = get().docs[path]
+  if (doc === undefined || doc.readOnly === true || doc.content === doc.saved) return
   const content = doc.content
   try {
-    const { mtime, conflict } = await api().vault.writeText(path, content, doc.mtime)
+    const { version, conflict } = await api().vault.writeText(path, content, doc.version, keep)
+    failing.delete(path)
     set((s) => {
       const current = s.docs[path]
-      return current === undefined ? {} : { docs: { ...s.docs, [path]: { ...current, saved: content, mtime } } }
+      return current === undefined ? {} : { docs: { ...s.docs, [path]: { ...current, saved: content, version } } }
     })
     if (conflict !== null) {
       toast(`${baseName(path)} was changed outside Sandox while you were editing. That version was kept as “${baseName(conflict)}”.`, 'error')
-      await refreshVault()
     }
+    // NOTE: every way of saving ends here, so tasks, links and search follow no matter whether it was the timer, ⌘S, a closed tab or a quick capture
+    void (conflict !== null ? refreshVault() : refreshEntry(path)).catch(reportError)
   } catch (err) {
-    reportError(err)
+    // NOTE: the text stays in the editor and is tried again until it is on disk; the message is shown once, not on every try
+    if (!failing.has(path)) toast(`${baseName(path)} is not saved yet. ${messageOf(err)}`, 'error')
+    failing.add(path)
+    scheduleSave(path, 5000)
   }
 }
 
-export const saveAll = async (): Promise<void> => {
-  const { docs } = get()
-  await Promise.all(Object.keys(docs).filter((p) => docs[p]?.content !== docs[p]?.saved).map((p) => saveNow(p)))
+// Saves of one file run one after the other, each starting from the version the last one produced. Resolves to false when the text is still not on disk.
+export const saveNow = async (path: string, keep = false): Promise<boolean> => {
+  const timer = saveTimers.get(path)
+  if (timer !== undefined) window.clearTimeout(timer)
+  saveTimers.delete(path)
+  const job = (saving.get(path) ?? Promise.resolve()).then(() => writeDoc(path, keep))
+  saving.set(path, job)
+  await job
+  if (saving.get(path) === job) saving.delete(path)
+  return !isDirty(path)
 }
 
-export const setContent = (path: string, content: string): void => {
-  set((s) => ({ docs: { ...s.docs, [path]: { ...s.docs[path], saved: s.docs[path]?.saved ?? '', content } } }))
+const scheduleSave = (path: string, wait: number): void => {
   const timer = saveTimers.get(path)
   if (timer !== undefined) window.clearTimeout(timer)
   saveTimers.set(
     path,
-    window.setTimeout(() => {
-      void saveNow(path).then(() => (kindOf(path) === 'markdown' ? refreshVault() : undefined))
-    }, 600)
+    window.setTimeout(() => void saveNow(path), wait)
   )
 }
 
-export const closeSide = (): void => {
-  const { side, tabs, docs } = get()
-  if (side === null) return
-  void saveNow(side)
-  const { [side]: closed, ...rest } = docs
-  set({ side: null, docs: tabs.includes(side) && closed !== undefined ? docs : rest })
+// Returns the files that could not be saved.
+export const saveAll = async (): Promise<string[]> => {
+  const dirty = Object.keys(get().docs).filter((p) => isDirty(p) || saving.has(p))
+  await Promise.all(dirty.map((p) => saveNow(p)))
+  return dirty.filter((p) => isDirty(p) && get().docs[p]?.readOnly !== true)
+}
+
+export const setContent = (path: string, content: string): void => {
+  const doc = get().docs[path]
+  if (doc?.readOnly === true || doc?.content === content) return
+  set((s) => ({ docs: { ...s.docs, [path]: { ...s.docs[path], saved: s.docs[path]?.saved ?? '', content } } }))
+  scheduleSave(path, 600)
+}
+
+const settled = async (path: string): Promise<boolean> => {
+  if (!isDirty(path) || (await saveNow(path))) return true
+  toast(`${baseName(path)} stays open because it could not be saved yet.`, 'error')
+  return false
+}
+
+export const closeSide = async (): Promise<void> => {
+  const closing = get().side
+  if (closing === null || !(await settled(closing))) return
+  set((s) => {
+    if (s.side !== closing) return {}
+    const { [closing]: _closed, ...rest } = s.docs
+    return { side: null, docs: s.tabs.includes(closing) ? s.docs : rest }
+  })
   persistSession()
 }
 
-export const closeTab = (path: string): void => {
-  void saveNow(path)
-  const { tabs, active, docs, side } = get()
-  const i = tabs.indexOf(path)
-  const next = tabs.filter((t) => t !== path)
-  const { [path]: closed, ...others } = docs
-  const rest = side === path && closed !== undefined ? docs : others
-  set({
-    tabs: next,
-    docs: rest,
-    active: active === path ? (next[Math.min(i, next.length - 1)] ?? null) : active
+export const closeTab = async (path: string): Promise<void> => {
+  if (!(await settled(path))) return
+  set((s) => {
+    const i = s.tabs.indexOf(path)
+    const tabs = s.tabs.filter((t) => t !== path)
+    const { [path]: _closed, ...rest } = s.docs
+    return { tabs, docs: s.side === path ? s.docs : rest, active: s.active === path ? (tabs[Math.min(i, tabs.length - 1)] ?? null) : s.active }
   })
+  const { active } = get()
+  if (active !== null) visit(active)
   persistSession()
 }
 
 export const setActive = (path: string): void => {
   set({ active: path })
+  visit(path)
   persistSession()
 }
 
-export const setUi = (patch: Partial<Pick<State, 'mdMode' | 'leftPanel' | 'inspector' | 'focus' | 'expanded' | 'searchQuery'>>): void => {
+export const setUi = (patch: Partial<Pick<State, 'mdMode' | 'leftPanel' | 'inspector' | 'ask' | 'focus' | 'expanded' | 'searchQuery'>>): void => {
   set(patch)
   persistSession()
 }
@@ -325,12 +460,16 @@ export const handleExternalChanges = async (paths: string[]): Promise<void> => {
         const disk = await api().vault.readDoc(p)
         const current = get().docs[p]
         if (current === undefined) return
-        // NOTE: a note with unsaved edits is left alone; if the disk version really differs, the next save keeps it as a conflicted copy
-        if (current.content !== current.saved) {
-          if (disk.content === current.saved) set((s) => ({ docs: { ...s.docs, [p]: { ...current, content: s.docs[p]?.content ?? current.content, mtime: disk.mtime } } }))
+        if (current.content === current.saved) {
+          set((s) => ({ docs: { ...s.docs, [p]: { content: disk.content, saved: disk.content, version: disk.version, readOnly: disk.readOnly } } }))
           return
         }
-        set((s) => ({ docs: { ...s.docs, [p]: { content: disk.content, saved: disk.content, mtime: disk.mtime } } }))
+        if (disk.content === current.saved || disk.readOnly) return
+        // NOTE: when both sides changed different lines, the outside change is folded into what is being typed. When they touch the same lines nothing is guessed: the next save keeps the other version as a conflicted copy
+        const merged = applyPatch(current.content, structuredPatch('', '', current.saved, disk.content))
+        if (merged === false) return
+        set((s) => ({ docs: { ...s.docs, [p]: { content: merged, saved: disk.content, version: disk.version } } }))
+        scheduleSave(p, 600)
       } catch {
         return
       }
@@ -338,21 +477,23 @@ export const handleExternalChanges = async (paths: string[]): Promise<void> => {
   )
 }
 
-export const uniquePath = async (dir: string, name: string, ext: string): Promise<string> => {
+// Creates a file under the first free name and never touches one that is already there.
+export const createFree = async (dir: string, name: string, content: (path: string) => string): Promise<string> => {
+  const full = withNoteExt(name.trim())
+  const dot = full.lastIndexOf('.')
   for (let i = 0; ; i++) {
-    const candidate = joinPath(dir, `${name}${i === 0 ? '' : ` ${i}`}${ext}`)
-    if (!(await api().vault.exists(candidate))) return candidate
+    const path = joinPath(dir, `${full.slice(0, dot)}${i === 0 ? '' : ` ${i}`}${full.slice(dot)}`)
+    if (await api().vault.createText(path, content(path))) return path
   }
 }
+
+export const starterText = (path: string): string => (kindOf(path) === 'markdown' ? `# ${stem(path)}\n\n` : kindOf(path) === 'json' ? '{\n  \n}\n' : '')
 
 export const createNote = async (dir = ''): Promise<void> => {
   const name = await askInput({ title: 'New note', label: dir === '' ? 'In vault root' : `In ${dir}`, value: 'Untitled', confirm: 'Create' })
   if (name === null || name.trim() === '') return
-  const hasExt = /\.[a-z0-9]{1,6}$/i.test(name.trim())
-  const path = await uniquePath(dir, hasExt ? name.trim().replace(/\.[^.]+$/, '') : name.trim(), hasExt ? name.trim().slice(name.trim().lastIndexOf('.')) : '.md')
-  const initialContent = kindOf(path) === 'markdown' ? `# ${baseName(path).replace(/\.[^.]+$/, '')}\n\n` : kindOf(path) === 'json' ? '{\n  \n}\n' : ''
   try {
-    await api().vault.writeText(path, initialContent)
+    const path = await createFree(dir, name, starterText)
     await refreshVault()
     await openFile(path)
   } catch (err) {
@@ -380,8 +521,8 @@ const remapKeys = <T,>(record: Record<string, T>, from: string, to: string): Rec
 
 export const renamePath = async (from: string, to: string): Promise<void> => {
   if (from === to) return
-  await saveAll()
   try {
+    if ((await saveAll()).length > 0) throw new Error('Some open notes could not be saved, so nothing was renamed')
     const rewritten = await api().vault.rename(from, to)
     const remap = (p: string): string => (p === from ? to : p.startsWith(`${from}/`) ? to + p.slice(from.length) : p)
     set((s) => ({
@@ -389,6 +530,7 @@ export const renamePath = async (from: string, to: string): Promise<void> => {
       side: s.side === null ? null : remap(s.side),
       recent: s.recent.map(remap),
       active: s.active === null ? null : remap(s.active),
+      trail: s.trail.map(remap),
       docs: remapKeys(s.docs, from, to),
       expanded: remapKeys(s.expanded, from, to)
     }))
@@ -415,23 +557,26 @@ export const deletePath = async (path: string, isDir: boolean): Promise<void> =>
     danger: true
   })
   if (!ok) return
+  const inside = (p: string): boolean => p === path || p.startsWith(`${path}/`)
   try {
+    // NOTE: the last edits go to the Trash with the file, and no save is left waiting that would bring the file back
+    await Promise.all(Object.keys(get().docs).filter(inside).map((p) => saveNow(p)))
     await api().vault.trash(path)
-    get()
-      .tabs.filter((t) => t === path || t.startsWith(`${path}/`))
-      .forEach((t) => {
-        const timer = saveTimers.get(t)
-        if (timer !== undefined) window.clearTimeout(timer)
-        saveTimers.delete(t)
-        set((s) => ({ docs: { ...s.docs, [t]: { content: '', saved: '' } } }))
-        closeTab(t)
-      })
-    const side = get().side
-    if (side !== null && (side === path || side.startsWith(`${path}/`))) {
-      set((s) => ({ docs: { ...s.docs, [side]: { content: '', saved: '' } } }))
-      closeSide()
-    }
-    set((s) => ({ recent: s.recent.filter((r) => r !== path && !r.startsWith(`${path}/`)) }))
+    Object.keys(get().docs).filter(inside).forEach((p) => {
+      window.clearTimeout(saveTimers.get(p))
+      saveTimers.delete(p)
+    })
+    set((s) => {
+      const tabs = s.tabs.filter((t) => !inside(t))
+      return {
+        tabs,
+        side: s.side !== null && inside(s.side) ? null : s.side,
+        active: s.active !== null && inside(s.active) ? (tabs[Math.min(s.tabs.indexOf(s.active), tabs.length - 1)] ?? null) : s.active,
+        docs: Object.fromEntries(Object.entries(s.docs).filter(([p]) => !inside(p))),
+        recent: s.recent.filter((r) => !inside(r))
+      }
+    })
+    persistSession()
     await refreshVault()
   } catch (err) {
     reportError(err)
@@ -445,10 +590,7 @@ export const readForContext = async (path: string): Promise<string> => {
 
 export const ensureDoc = async (path: string, fallback: () => string): Promise<void> => {
   if (get().docs[path] !== undefined) return
-  if (!(await api().vault.exists(path))) {
-    await api().vault.writeText(path, fallback())
-    await refreshVault()
-  }
+  if (await api().vault.createText(path, fallback())) await refreshVault()
   if (get().docs[path] === undefined) await loadDoc(path)
 }
 
@@ -458,17 +600,12 @@ export const editText = async (path: string, edit: (src: string) => string): Pro
     setContent(path, edit(doc.content))
     return
   }
-  await api().vault.writeText(path, edit(await api().vault.readText(path)))
-  await refreshVault()
+  const { content, version } = await api().vault.readDoc(path)
+  await api().vault.writeText(path, edit(content), version)
+  await refreshEntry(path)
 }
 
-export const toggleTaskLine = (path: string, line: number): Promise<void> =>
-  editText(path, (src) =>
-    src
-      .split('\n')
-      .map((l, i) => (i === line ? l.replace(/\[([ xX])\]/, (_m, c: string) => (c === ' ' ? '[x]' : '[ ]')) : l))
-      .join('\n')
-  ).catch(reportError)
+export const toggleTaskLine = (path: string, line: number, text?: string): Promise<void> => editText(path, (src) => toggleTaskAt(src, line, text)).catch(reportError)
 
 export const importInto = async (dir: string, paths?: string[]): Promise<void> => {
   try {
@@ -482,6 +619,32 @@ export const importInto = async (dir: string, paths?: string[]): Promise<void> =
   }
 }
 
+
+// Brings pasted or dropped files into the attachments folder and returns the names to link to them by.
+export const importedLinks = async (files: File[]): Promise<string[]> => {
+  const { settings } = get()
+  const names: string[] = []
+  try {
+    for (const file of files) {
+      const source = api().vault.pathForFile(file)
+      if (source !== '') {
+        const [added] = await api().vault.importPaths([source], settings?.attachments ?? '')
+        if (added === undefined) continue
+        await refreshVault()
+        names.push(linkNameFor(added, get().files))
+      } else {
+        const now = new Date()
+        const stamp = `${now.toLocaleDateString('sv')} ${now.toLocaleTimeString('sv').replaceAll(':', '')}`
+        const name = file.name === '' || /^image\.\w+$/.test(file.name) ? `Pasted image ${stamp}.${file.type.split('/')[1]?.replace('jpeg', 'jpg') ?? 'png'}` : file.name
+        names.push(await api().vault.attach(name, new Uint8Array(await file.arrayBuffer())))
+      }
+    }
+    await refreshVault()
+  } catch (err) {
+    reportError(err)
+  }
+  return names
+}
 
 let jumpId = 0
 

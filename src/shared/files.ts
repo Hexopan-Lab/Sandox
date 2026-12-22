@@ -28,12 +28,19 @@ const KINDS: Record<string, FileKind> = {
 export const extOf = (path: string): string => {
   const name = baseName(path)
   const dot = name.lastIndexOf('.')
-  return dot <= 0 ? name.toLowerCase() : name.slice(dot + 1).toLowerCase()
+  // NOTE: a bare name is not an extension, or a link to a note called “Go” or “SQL” would be taken for a code file
+  if (dot <= 0) return name.toLowerCase() === 'dockerfile' ? 'dockerfile' : ''
+  return name.slice(dot + 1).toLowerCase()
 }
 
 export const kindOf = (path: string): FileKind => KINDS[extOf(path)] ?? 'other'
 
+// “v1.2” and “2024.01.15” are note names, not files with the extension “2” or “15”.
+export const withNoteExt = (name: string): string => (/\.[a-z0-9]{1,9}$/i.test(name) && kindOf(name) !== 'other' ? name : `${name}.md`)
+
 export const isTextKind = (kind: FileKind): boolean => ['markdown', 'json', 'yaml', 'csv', 'code', 'text', 'tex'].includes(kind)
+
+export const isMedia = (kind: FileKind): boolean => kind === 'video' || kind === 'audio'
 
 export const baseName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
 
@@ -69,9 +76,14 @@ export const safeDecode = (value: string): string => {
   }
 }
 
+// NOTE: macOS may store “é” as two characters where a link has one; both spellings must find the same file
+const keyOf = (path: string): string => path.toLowerCase().normalize('NFC')
+
 interface Resolver {
   exact: Map<string, string>
   byName: Map<string, string>
+  byTail: Map<string, string>
+  subtitles: Map<string, string>
   aliases: Map<string, string>
 }
 
@@ -82,14 +94,29 @@ const depthOf = (path: string): number => path.split('/').length
 const buildResolver = (files: readonly string[], aliases: Record<string, string> = {}): Resolver => {
   const exact = new Map<string, string>()
   const byName = new Map<string, string>()
+  const byTail = new Map<string, string>()
+  const subtitles = new Map<string, string>()
   for (const f of files) {
-    const lower = f.toLowerCase()
+    const lower = keyOf(f)
     if (!exact.has(lower)) exact.set(lower, f)
     const name = baseName(lower)
     const current = byName.get(name)
     if (current === undefined || depthOf(f) < depthOf(current)) byName.set(name, f)
+    for (let at = lower.indexOf('/'); at >= 0; at = lower.indexOf('/', at + 1)) {
+      const tail = lower.slice(at + 1)
+      const best = tail.includes('/') ? byTail.get(tail) : undefined
+      if (tail.includes('/') && (best === undefined || depthOf(f) < depthOf(best))) byTail.set(tail, f)
+    }
+    if (/\.(vtt|srt)$/.test(lower)) {
+      const dir = dirName(lower)
+      const parts = name.split('.').slice(0, -1)
+      for (let n = parts.length; n > 0; n--) {
+        const key = joinPath(dir, parts.slice(0, n).join('.'))
+        if (!subtitles.has(key)) subtitles.set(key, f)
+      }
+    }
   }
-  return { exact, byName, aliases: new Map(Object.entries(aliases).map(([alias, path]) => [alias.toLowerCase(), path])) }
+  return { exact, byName, byTail, subtitles, aliases: new Map(Object.entries(aliases).map(([alias, path]) => [keyOf(alias), path])) }
 }
 
 // NOTE: the lookup tables are built once per file list, so resolving a link no longer scans every file
@@ -108,22 +135,27 @@ export const setAliases = (files: readonly string[], aliases: Record<string, str
 export const resolveLink = (target: string, files: readonly string[], from = ''): string | null => {
   const clean = target.split(/[#^|]/)[0]?.trim() ?? ''
   if (clean === '') return null
-  const { exact, byName, aliases } = resolverFor(files)
-  const lower = clean.toLowerCase().replace(/^\/+/, '')
+  const { exact, byName, byTail, aliases } = resolverFor(files)
+  const lower = keyOf(clean).replace(/^\/+/, '')
+  // NOTE: “Node.js” may be a script or a note called “Node.js”, so both readings are tried whatever the name looks like
   const hasExt = /\.[a-z0-9]+$/i.test(clean)
-  for (const c of hasExt ? [lower] : [`${lower}.md`, lower]) {
-    const direct = exact.get(c) ?? exact.get(resolveRelative(from, c).toLowerCase())
-    if (direct !== undefined) return direct
-    if (!c.includes('/')) {
-      const named = byName.get(c)
-      if (named !== undefined) return named
-      continue
-    }
-    let best: string | undefined
-    for (const [key, path] of exact) if (key.endsWith(`/${c}`) && (best === undefined || depthOf(path) < depthOf(best))) best = path
-    if (best !== undefined) return best
+  for (const c of hasExt ? [lower, `${lower}.md`] : [`${lower}.md`, lower]) {
+    const found = exact.get(c) ?? exact.get(keyOf(resolveRelative(from, c))) ?? (c.includes('/') ? byTail.get(c) : byName.get(c))
+    if (found !== undefined) return found
   }
   return aliases.get(lower) ?? null
+}
+
+// A video or recording is described by the subtitle file that sits next to it: “talk.mp4” by “talk.srt” or “talk.en.vtt”.
+export const transcriptFor = (path: string, files: readonly string[]): string | null => {
+  if (!isMedia(kindOf(path))) return null
+  return resolverFor(files).subtitles.get(keyOf(path.slice(0, path.length - extOf(path).length - 1))) ?? null
+}
+
+// The shortest wikilink text that leads to exactly this file: its name, or its full path when another file has the same name.
+export const linkNameFor = (path: string, files: readonly string[], from = ''): string => {
+  const strip = (p: string): string => (/\.md$/i.test(p) ? p.slice(0, -3) : p)
+  return [strip(baseName(path)), baseName(path), strip(path)].find((name) => resolveLink(name, files, from) === path) ?? path
 }
 
 export const relativePath = (fromFile: string, to: string): string => {
@@ -157,8 +189,6 @@ export const fuzzyScore = (query: string, target: string): number => {
   }
   return score - t.length * 0.05
 }
-
-export const isMedia = (kind: FileKind): boolean => kind === 'video' || kind === 'audio'
 
 export const parseTime = (value: string): number | null => {
   const parts = value.trim().split(':').map(Number)

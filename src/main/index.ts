@@ -1,5 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, protocol, shell } from 'electron'
-import { createReadStream, existsSync } from 'node:fs'
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, protocol, screen, session, shell, type Rectangle } from 'electron'
+import { createReadStream, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { extname, join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -8,12 +8,14 @@ import { safeDecode } from '@shared/files'
 import { nativeSource, resolveTheme } from '@shared/themes'
 import type { McpConfig, SettingsPatch, VaultInfo } from '@shared/types'
 import { iconPath, persistAppIcon, showAppIcon } from './appIcon'
+import * as brain from './brain'
+import { installMenu } from './menu'
 import { getSettings, rememberVault, updateSettings } from './settings'
 import * as tex from './tex'
 import * as vault from './vault'
 
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'vault', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }
+  { scheme: 'vault', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } }
 ])
 
 let win: BrowserWindow | null = null
@@ -36,15 +38,17 @@ tags: [sandox, welcome]
 
 **Sandox** is one quiet place for everything you keep: notes, PDFs, video, music, LaTeX, data. It all lives as plain files in this folder, so it works with Obsidian, git and any editor.
 
-## The five keys worth knowing
+## The keys worth knowing
 - **⌘/Ctrl + K** finds anything: files, text inside them, and every command
 - **⌘/Ctrl + Shift + N** captures a thought into your Inbox
 - **⌘/Ctrl + E** switches between writing, split and reading
-- **⌘/Ctrl + I** shows the outline, backlinks and related files
+- **⌘/Ctrl + J** asks a question about everything in here
+- **⌘/Ctrl + Shift + I** shows the outline, backlinks and related files
 - **⌘/Ctrl + .** hides everything but the page
 
 ## Try this
-- Link notes with [[Ideas]] and tag them like #inbox
+- Link notes with [[Ideas]] and tag them like #inbox. Rest the pointer on a link to look inside it
+- Type \`/\` on an empty line for headings, tasks, tables and more, or paste a screenshot straight in
 - Write maths inline like $e^{i\\pi} + 1 = 0$ or as a block with \`$\`
 - Drop a lecture video or a podcast in here, then press **⌘/Ctrl + Shift + T** while it plays to stamp the time into your note. Click the stamp later to jump back to that moment
 - Link to a page of a PDF with \`[[paper.pdf#page=5]]\`; it opens beside your note
@@ -69,7 +73,9 @@ const serveVaultFile = async (request: Request): Promise<Response> => {
     const headers: Record<string, string> = {
       'content-type': MIME[extname(full).toLowerCase()] ?? 'application/octet-stream',
       'accept-ranges': 'bytes',
-      'cache-control': 'no-cache'
+      'cache-control': 'no-cache',
+      // NOTE: lets the page read pixels and samples of vault files, for covers and the sound visualiser
+      'access-control-allow-origin': '*'
     }
     const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') ?? '')
     if (range === null || (range[1] === '' && range[2] === '')) {
@@ -88,11 +94,27 @@ const serveVaultFile = async (request: Request): Promise<Response> => {
   }
 }
 
+const boundsFile = (): string => join(app.getPath('userData'), 'window.json')
+
+// Where the window was last time, unless that screen is no longer there.
+const savedBounds = (): Partial<Rectangle> => {
+  try {
+    const b = JSON.parse(readFileSync(boundsFile(), 'utf8')) as Rectangle
+    if (![b.x, b.y, b.width, b.height].every(Number.isFinite)) return {}
+    const area = screen.getDisplayMatching(b).workArea
+    const visible = b.x < area.x + area.width - 80 && b.x + b.width > area.x + 80 && b.y >= area.y - 10 && b.y < area.y + area.height - 80
+    return visible ? b : {}
+  } catch {
+    return {}
+  }
+}
+
 const createWindow = (): void => {
   const isMac = process.platform === 'darwin'
   win = new BrowserWindow({
     width: 1440,
     height: 900,
+    ...savedBounds(),
     minWidth: 720,
     minHeight: 480,
     title: 'Sandox',
@@ -111,22 +133,56 @@ const createWindow = (): void => {
   win.once('ready-to-show', () => win?.show())
   // NOTE: edits are saved a moment after typing stops, so the window waits for the page to write them before it closes
   let flushed = false
+  let asking = false
   const created = win
+  created.on('close', () => {
+    try {
+      if (!created.isFullScreen()) writeFileSync(boundsFile(), JSON.stringify(created.getNormalBounds()))
+    } catch (err) {
+      console.error('Could not remember the window position:', (err as Error).message)
+    }
+  })
   created.on('close', (event) => {
     if (flushed || created.webContents.isDestroyed() || created.webContents.isCrashed()) return
     event.preventDefault()
-    let done = false
-    const finish = (): void => {
-      if (done) return
-      done = true
+    if (asking) return
+    asking = true
+    const leave = (): void => {
       flushed = true
-      ipcMain.removeListener('app:flushed', finish)
       if (!created.isDestroyed()) created.close()
       if (quitting) app.quit()
     }
-    ipcMain.once('app:flushed', finish)
-    setTimeout(finish, 2000)
+    const onFlushed = (_e: unknown, unsaved: string[]): void => settle(unsaved)
+    // NOTE: a page that does not answer may still be writing to a slow disk, so the user decides; closing silently would lose the text
+    const timer = setTimeout(() => settle(null), 8000)
+    const settle = (unsaved: string[] | null): void => {
+      clearTimeout(timer)
+      ipcMain.removeListener('app:flushed', onFlushed)
+      if (created.isDestroyed() || !asking) return
+      if (unsaved !== null && unsaved.length === 0) return leave()
+      const choice = dialog.showMessageBoxSync(created, {
+        type: 'warning',
+        message: unsaved === null ? 'Sandox is still saving your notes' : 'Some notes could not be saved',
+        detail: unsaved === null ? 'Closing now may lose your latest edits.' : `Your latest edits to ${unsaved.join(', ')} are not on disk yet. Check that the disk is connected and has free space.`,
+        buttons: ['Keep Sandox open', 'Close without saving'],
+        defaultId: 0,
+        cancelId: 0
+      })
+      asking = false
+      if (choice === 1) return leave()
+      quitting = false
+    }
+    ipcMain.once('app:flushed', onFlushed)
+    created.webContents.once('render-process-gone', () => settle([]))
     created.webContents.send('app:flush')
+  })
+  // NOTE: a page that crashed would stay blank until the app is restarted, so it is loaded again; everything but the last moment of typing is on disk
+  let revived = 0
+  created.webContents.on('render-process-gone', (_e, { reason }) => {
+    console.error('The page stopped:', reason)
+    if (asking || quitting || created.isDestroyed() || Date.now() - revived < 10_000) return
+    revived = Date.now()
+    created.webContents.reload()
   })
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:|^mailto:/.test(url)) void shell.openExternal(url)
@@ -170,11 +226,25 @@ const registerIpc = (): void => {
     if (root !== lastVault && !recentVaults.includes(root)) throw new Error('That folder has not been opened as a vault')
     return openVault(root)
   })
-  ipcMain.handle('vault:snapshot', () => vault.snapshot())
+  ipcMain.handle('vault:snapshot', (_e, rescan?: boolean) => vault.snapshot(rescan))
+  ipcMain.handle('vault:entry', (_e, p: string) => vault.entry(p))
+  ipcMain.handle('vault:createText', (_e, p: string, content: string) => vault.createText(p, content))
+  ipcMain.handle('vault:versions', (_e, p: string) => vault.versions(p))
+  ipcMain.handle('vault:readVersion', (_e, p: string, at: number) => vault.readVersion(p, at))
+  ipcMain.handle('vault:mentions', (_e, p: string) => vault.mentions(p))
+  ipcMain.handle('vault:unreadPdfs', () => vault.unreadPdfs())
+  ipcMain.handle('vault:pdfPages', (_e, p: string) => vault.pdfPages(p))
+  ipcMain.handle('vault:keepPdfPages', (_e, p: string, pages: string[]) => vault.keepPdfPages(p, pages))
+  ipcMain.handle('vault:attach', (_e, name: string, bytes: Uint8Array) => vault.attach(name, bytes))
+  ipcMain.handle('brain:status', () => brain.status())
+  ipcMain.handle('brain:ask', (_e, id: number, question: string, only: string | null, history: { question: string; answer: string }[]) =>
+    brain.ask(id, question, (limit) => vault.passages(question, limit, only), history, (event) => send('brain:event', event))
+  )
+  ipcMain.handle('brain:stop', (_e, id: number) => brain.stop(id))
   ipcMain.handle('vault:readText', (_e, p: string) => vault.readText(p))
   ipcMain.handle('vault:readDoc', (_e, p: string) => vault.readDoc(p))
   ipcMain.handle('vault:readBinary', (_e, p: string) => vault.readBinary(p))
-  ipcMain.handle('vault:writeText', (_e, p: string, content: string, baseMtime?: number) => vault.writeText(p, content, baseMtime))
+  ipcMain.handle('vault:writeText', (_e, p: string, content: string, base?: string, keep?: boolean) => vault.writeText(p, content, base, keep))
   ipcMain.handle('vault:mkdir', (_e, p: string) => vault.makeDir(p))
   ipcMain.handle('vault:rename', (_e, from: string, to: string) => vault.move(from, to))
   ipcMain.handle('vault:trash', (_e, p: string) => vault.trash(p))
@@ -217,6 +287,15 @@ const registerIpc = (): void => {
 
 app.setName('Sandox')
 
+// NOTE: two copies of the app would overwrite each other's settings and notes, so a second launch brings the first window forward
+if (!app.requestSingleInstanceLock()) app.exit(0)
+app.on('second-instance', () => {
+  if (win === null || win.isDestroyed()) return
+  if (win.isMinimized()) win.restore()
+  win.focus()
+})
+app.on('will-quit', brain.shutdown)
+
 let quitting = false
 app.on('before-quit', () => {
   quitting = true
@@ -225,7 +304,10 @@ app.on('before-quit', () => {
 void app.whenReady().then(() => {
   nativeTheme.themeSource = nativeSource(getSettings().theme)
   protocol.handle('vault', serveVaultFile)
+  const allowed = ['fullscreen', 'clipboard-sanitized-write']
+  session.defaultSession.setPermissionRequestHandler((_contents, permission, answer) => answer(allowed.includes(permission)))
   registerIpc()
+  installMenu((id) => send('app:command', id))
   createWindow()
   const { appIcon } = getSettings()
   showAppIcon(appIcon)

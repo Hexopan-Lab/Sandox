@@ -1,4 +1,4 @@
-import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
+import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { json, jsonParseLinter } from '@codemirror/lang-json'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
@@ -7,7 +7,7 @@ import { bracketMatching, foldGutter, foldKeymap, HighlightStyle, indentOnInput,
 import { languages } from '@codemirror/language-data'
 import { linter, lintGutter } from '@codemirror/lint'
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
-import { Compartment, EditorState, type Extension } from '@codemirror/state'
+import { Annotation, Compartment, EditorState, Prec, type Extension } from '@codemirror/state'
 import {
   drawSelection,
   dropCursor,
@@ -21,9 +21,10 @@ import {
 } from '@codemirror/view'
 import { tags as t } from '@lezer/highlight'
 import { useEffect, useRef } from 'react'
-import { baseName, safeDecode, stem, type FileKind } from '../lib/files'
+import { handleDrop, handlePaste, markdownCompletions, markdownKeys } from '../lib/editorCommands'
+import { baseName, safeDecode, type FileKind } from '../lib/files'
 import { openTarget } from '../lib/links'
-import { useStore } from '../store'
+import { livePreview, startOfText } from '../lib/livePreview'
 
 const highlight = HighlightStyle.define([
   { tag: t.heading1, fontSize: '1.6em', fontWeight: '700', color: 'var(--text-strong)' },
@@ -72,23 +73,8 @@ const theme = EditorView.theme({
   '.cm-placeholder': { color: 'var(--faint)' }
 })
 
-const wikilinkCompletion = (context: CompletionContext): CompletionResult | null => {
-  const before = context.matchBefore(/\[\[[^\]\n]*/)
-  if (before === null) return null
-  const files = useStore.getState().files
-  return {
-    from: before.from + 2,
-    options: files.map((f) => {
-      const isNote = /\.md$/i.test(f)
-      const label = isNote ? stem(f) : baseName(f)
-      return { label, detail: f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '', apply: `${label}]]`, type: isNote ? 'text' : 'variable' }
-    }),
-    validFor: /^[^\]\n]*$/
-  }
-}
-
-const languageFor = (kind: FileKind): Extension => {
-  if (kind === 'markdown') return [yamlFrontmatter({ content: markdown({ base: markdownLanguage, codeLanguages: languages }) }), autocompletion({ override: [wikilinkCompletion] })]
+const languageFor = (kind: FileKind, path: string): Extension => {
+  if (kind === 'markdown') return [yamlFrontmatter({ content: markdown({ base: markdownLanguage, codeLanguages: languages }) }), autocompletion({ override: markdownCompletions(path), icons: false }), Prec.high(keymap.of(markdownKeys))]
   if (kind === 'json') return [json(), linter(jsonParseLinter(), { delay: 400 }), lintGutter()]
   if (kind === 'yaml') return yaml()
   return []
@@ -114,8 +100,24 @@ const followLink = (path: string): Extension =>
     }
   })
 
+// NOTE: these keys belong to the app (link graph, outline, side pane), so the editor must not act on them as well
+const APP_KEYS = new Set(['Mod-g', 'Mod-i', 'Shift-Mod-\\'])
+const ownKeys = [...defaultKeymap, ...searchKeymap].filter((k) => !APP_KEYS.has(k.key ?? '') && !APP_KEYS.has(k.mac ?? ''))
+
+// Marks a change that came from the store and not from the keyboard, so it is not reported back as an edit.
+const fromStore = Annotation.define<boolean>()
+const reports = new Compartment()
+const preview = new Compartment()
+const access = new Compartment()
+
+// The editor works with plain line feeds; a file from Windows gets its own line endings back when it is handed over.
+const plain = (text: string): string => text.replace(/\r\n?/g, '\n')
+const endingOf = (text: string): string => (text.includes('\r\n') ? '\r\n' : '\n')
+
 const states = new Map<string, EditorState>()
 const live = new Map<string, EditorView>()
+
+export const forgetEditors = (): void => states.clear()
 
 export const insertAtCursor = (path: string, text: string): boolean => {
   const view = live.get(path)
@@ -124,6 +126,14 @@ export const insertAtCursor = (path: string, text: string): boolean => {
   view.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length }, scrollIntoView: true })
   view.focus()
   return true
+}
+
+// Whether the cursor is still where it was put when the note was opened, so nobody has chosen a place to write yet.
+export const isUntouched = (path: string): boolean => {
+  const view = live.get(path)
+  if (view === undefined) return true
+  const { empty, head } = view.state.selection.main
+  return empty && head === Math.min(startOfText(view.state.doc.toString()), view.state.doc.length)
 }
 
 export const revealLine = (path: string, line: number): boolean => {
@@ -135,23 +145,24 @@ export const revealLine = (path: string, line: number): boolean => {
   return true
 }
 
-export const forgetEditorState = (path: string): void => {
-  states.delete(path)
-}
-
 interface Props {
   path: string
   kind: FileKind
   value: string
   onChange: (value: string) => void
   fontSize: number
+  livePreview?: boolean
+  readOnly?: boolean
 }
 
-export const Editor = ({ path, kind, value, onChange, fontSize }: Props): React.JSX.Element => {
+export const Editor = ({ path, kind, value, onChange, fontSize, livePreview: drawn = false, readOnly = false }: Props): React.JSX.Element => {
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
+  const ending = useRef('\n')
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
+  const text = plain(value)
+  if (value.includes('\n')) ending.current = endingOf(value)
 
   useEffect(() => {
     if (host.current === null) return
@@ -159,11 +170,15 @@ export const Editor = ({ path, kind, value, onChange, fontSize }: Props): React.
     const wrap = prose || kind === 'tex'
     const lang = new Compartment()
     const cached = states.get(path)
+    const listener = EditorView.updateListener.of((u) => {
+      if (u.docChanged && !u.transactions.some((tr) => tr.annotation(fromStore) === true)) onChangeRef.current(u.state.doc.toString().replaceAll('\n', ending.current))
+    })
     const state =
-      cached !== undefined && cached.doc.toString() === value
+      cached !== undefined && cached.doc.toString() === text
         ? cached
         : EditorState.create({
-            doc: value,
+            doc: text,
+            selection: { anchor: kind === 'markdown' ? Math.min(startOfText(text), text.length) : 0 },
             extensions: [
               prose ? [] : [lineNumbers(), foldGutter(), highlightActiveLineGutter()],
               history(),
@@ -178,18 +193,21 @@ export const Editor = ({ path, kind, value, onChange, fontSize }: Props): React.
               wrap ? EditorView.lineWrapping : [],
               followLink(path),
               EditorState.tabSize.of(2),
-              keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, ...completionKeymap, indentWithTab]),
+              keymap.of([...closeBracketsKeymap, ...ownKeys, ...historyKeymap, ...foldKeymap, ...completionKeymap, indentWithTab]),
               syntaxHighlighting(highlight),
               theme,
               placeholder(prose ? 'Start writing…' : ''),
-              lang.of(languageFor(kind)),
-              EditorView.contentAttributes.of({ spellcheck: wrap ? 'true' : 'false' }),
-              EditorView.updateListener.of((u) => {
-                if (u.docChanged) onChangeRef.current(u.state.doc.toString())
-              })
+              lang.of(languageFor(kind, path)),
+              preview.of([]),
+              access.of([]),
+              reports.of([]),
+              EditorView.perLineTextDirection.of(prose),
+              prose ? EditorView.domEventHandlers({ paste: handlePaste, drop: (e, view) => handleDrop(e, view, path) }) : [],
+              EditorView.contentAttributes.of({ spellcheck: wrap ? 'true' : 'false' })
             ]
           })
     const v = new EditorView({ state, parent: host.current })
+    v.dispatch({ effects: [reports.reconfigure(listener), preview.reconfigure(drawn && kind === 'markdown' ? livePreview(path) : []), access.reconfigure(readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [])] })
     view.current = v
     live.set(path, v)
     if (kind === 'code' || kind === 'tex') {
@@ -209,11 +227,21 @@ export const Editor = ({ path, kind, value, onChange, fontSize }: Props): React.
   }, [path, kind])
 
   useEffect(() => {
+    view.current?.dispatch({ effects: preview.reconfigure(drawn && kind === 'markdown' ? livePreview(path) : []) })
+  }, [drawn, kind, path])
+
+  // Text that changed elsewhere (another pane, another app, an older version) is put in as the smallest possible change, so the cursor and the undo history survive.
+  useEffect(() => {
     const v = view.current
     if (v === null) return
     const current = v.state.doc.toString()
-    if (current !== value) v.dispatch({ changes: { from: 0, to: current.length, insert: value } })
-  }, [value])
+    if (current === text) return
+    let from = 0
+    while (from < current.length && from < text.length && current[from] === text[from]) from++
+    let end = 0
+    while (end < current.length - from && end < text.length - from && current[current.length - 1 - end] === text[text.length - 1 - end]) end++
+    v.dispatch({ changes: { from, to: current.length - end, insert: text.slice(from, text.length - end) }, annotations: fromStore.of(true) })
+  }, [text])
 
   return (
     <div

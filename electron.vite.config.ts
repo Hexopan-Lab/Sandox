@@ -1,6 +1,28 @@
-import { resolve } from 'node:path'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { defineConfig } from 'electron-vite'
 import react from '@vitejs/plugin-react'
+import type { Plugin } from 'vite'
+
+const PDFJS = resolve('node_modules/pdfjs-dist')
+const PDFJS_DIRS = ['cmaps', 'standard_fonts', 'wasm']
+
+// Character maps, fonts and decoders that pdf.js loads while it runs, served under pdfjs/ in development and copied there by the build.
+const pdfjsAssets = (): Plugin => ({
+  name: 'pdfjs-assets',
+  configureServer(server) {
+    server.middlewares.use('/pdfjs', (req, res, next) => {
+      const [, dir = '', name = ''] = (req.url ?? '').split('?')[0]?.split('/') ?? []
+      const file = join(PDFJS, dir, basename(decodeURIComponent(name)))
+      if (!PDFJS_DIRS.includes(dir) || !existsSync(file)) return next()
+      if (name.endsWith('.wasm')) res.setHeader('content-type', 'application/wasm')
+      res.end(readFileSync(file))
+    })
+  },
+  generateBundle() {
+    for (const dir of PDFJS_DIRS) for (const name of readdirSync(join(PDFJS, dir)).filter((n) => !n.startsWith('quickjs'))) this.emitFile({ type: 'asset', fileName: `pdfjs/${dir}/${name}`, source: readFileSync(join(PDFJS, dir, name)) })
+  }
+})
 
 export default defineConfig({
   main: {
@@ -12,7 +34,7 @@ export default defineConfig({
   },
   renderer: {
     resolve: { alias: { '@shared': resolve('src/shared') } },
-    plugins: [react()],
+    plugins: [react(), pdfjsAssets()],
     build: { target: 'esnext' },
     worker: { format: 'es' }
   }

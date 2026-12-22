@@ -1,11 +1,12 @@
-import { X } from 'lucide-react'
-import { useEffect, useMemo } from 'react'
-import { baseName, dirName, isViewTab, kindOf, resolveLink } from '../lib/files'
+import { Link2, X } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import type { Mention } from '@shared/types'
+import { baseName, dirName, isViewTab, kindOf, linkNameFor, resolveLink } from '../lib/files'
 import { buildKnowledge, fileLabel, useAnalysis } from '../lib/knowledge'
-import { openByUser } from '../lib/links'
+import { openByUser, openHit } from '../lib/links'
 import { headingsOf, wordCount, type Heading } from '../lib/markdown'
 import { texHeadings } from '../lib/tex'
-import { jumpTo, setUi, useStore } from '../store'
+import { editText, jumpTo, reportError, setUi, useStore } from '../store'
 import { revealLine } from './Editor'
 import { FileIcon } from './Sidebar'
 
@@ -22,7 +23,7 @@ export const ago = (ms: number): string => {
 }
 
 const FileRow = ({ path, note }: { path: string; note?: string }): React.JSX.Element => (
-  <button className="insp-row" title={path} onClick={(e) => void openByUser(path, { side: e.metaKey || e.ctrlKey })}>
+  <button className="insp-row" title={path} data-target={path} onClick={(e) => void openByUser(path, { side: e.metaKey || e.ctrlKey })}>
     <FileIcon path={path} size={14} />
     <span>{fileLabel(path)}</span>
     {note !== undefined && <em>{note}</em>}
@@ -57,8 +58,35 @@ const Outline = ({ path, headings }: { path: string; headings: Heading[] }): Rea
   )
 }
 
+const useMentions = (path: string | null, on: boolean): Mention[] => {
+  const index = useStore((s) => s.index)
+  const [found, setFound] = useState<Mention[]>([])
+  useEffect(() => setFound([]), [path])
+  useEffect(() => {
+    if (path === null || !on || kindOf(path) !== 'markdown') return
+    let alive = true
+    const timer = window.setTimeout(() => void window.sandox.vault.mentions(path).then((list) => alive && setFound(list), () => undefined), 400)
+    return () => {
+      alive = false
+      window.clearTimeout(timer)
+    }
+  }, [path, on, index])
+  return found
+}
+
+// Turns a mention into a link, but only if the words are still where they were found.
+const linkMention = (m: Mention, to: string): Promise<void> =>
+  editText(m.path, (src) => {
+    const lines = src.split('\n')
+    const line = lines[m.line] ?? ''
+    if (line.slice(m.column, m.column + m.match.length) !== m.match) return src
+    const name = linkNameFor(to, useStore.getState().files, m.path)
+    lines[m.line] = `${line.slice(0, m.column)}[[${name === m.match ? name : `${name}|${m.match}`}]]${line.slice(m.column + m.match.length)}`
+    return lines.join('\n')
+  }).catch(reportError)
+
 export const Inspector = (): React.JSX.Element | null => {
-  const open = useStore((s) => s.inspector)
+  const open = useStore((s) => s.inspector && !s.ask)
   const active = useStore((s) => s.active)
   const path = active === null || isViewTab(active) ? null : active
   const doc = useStore((s) => (path === null ? undefined : s.docs[path]))
@@ -86,6 +114,7 @@ export const Inspector = (): React.JSX.Element | null => {
   }, [index, files, path])
   const words = useMemo(() => (doc === undefined || kind !== 'markdown' ? null : wordCount(doc.content)), [doc, kind])
 
+  const mentions = useMentions(path, open)
   if (!open) return null
   const related = path === null ? [] : (analysis.neighbours[path] ?? []).filter((r) => !outgoing.includes(r.path) && !backlinks.includes(r.path)).slice(0, 5)
   const keywords = path === null ? [] : (analysis.keywords[path] ?? []).slice(0, 8)
@@ -109,6 +138,19 @@ export const Inspector = (): React.JSX.Element | null => {
           {outgoing.length > 0 && (
             <Section title="Links to" count={outgoing.length}>
               {outgoing.map((o) => <FileRow key={o} path={o} />)}
+            </Section>
+          )}
+          {mentions.length > 0 && (
+            <Section title="Mentioned without a link" count={mentions.length}>
+              {mentions.map((m) => (
+                <div key={m.path} className="insp-mention">
+                  <button title={m.path} onClick={(e) => void openHit({ path: m.path, line: m.line + 1, text: m.text }, e.metaKey || e.ctrlKey)}>
+                    <strong>{fileLabel(m.path)}</strong>
+                    <em dir="auto">{m.text}</em>
+                  </button>
+                  <button className="icon-btn tiny" title="Make this a link" onClick={() => path !== null && void linkMention(m, path)}><Link2 size={13} /></button>
+                </div>
+              ))}
             </Section>
           )}
           {related.length > 0 && (

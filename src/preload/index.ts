@@ -13,11 +13,20 @@ const api: SandoxApi = {
     open: () => ipcRenderer.invoke('vault:open'),
     create: () => ipcRenderer.invoke('vault:create'),
     load: (root) => ipcRenderer.invoke('vault:load', root),
-    snapshot: () => ipcRenderer.invoke('vault:snapshot'),
+    snapshot: (rescan) => ipcRenderer.invoke('vault:snapshot', rescan),
+    entry: (p) => ipcRenderer.invoke('vault:entry', p),
+    createText: (p, c) => ipcRenderer.invoke('vault:createText', p, c),
+    versions: (p) => ipcRenderer.invoke('vault:versions', p),
+    readVersion: (p, at) => ipcRenderer.invoke('vault:readVersion', p, at),
+    mentions: (p) => ipcRenderer.invoke('vault:mentions', p),
+    unreadPdfs: () => ipcRenderer.invoke('vault:unreadPdfs'),
+    pdfPages: (p) => ipcRenderer.invoke('vault:pdfPages', p),
+    keepPdfPages: (p, pages) => ipcRenderer.invoke('vault:keepPdfPages', p, pages),
+    attach: (name, bytes) => ipcRenderer.invoke('vault:attach', name, bytes),
     readText: (p) => ipcRenderer.invoke('vault:readText', p),
     readDoc: (p) => ipcRenderer.invoke('vault:readDoc', p),
     readBinary: (p) => ipcRenderer.invoke('vault:readBinary', p),
-    writeText: (p, c, base) => ipcRenderer.invoke('vault:writeText', p, c, base),
+    writeText: (p, c, base, keep) => ipcRenderer.invoke('vault:writeText', p, c, base, keep),
     mkdir: (p) => ipcRenderer.invoke('vault:mkdir', p),
     rename: (from, to) => ipcRenderer.invoke('vault:rename', from, to),
     trash: (p) => ipcRenderer.invoke('vault:trash', p),
@@ -40,11 +49,21 @@ const api: SandoxApi = {
     engine: () => ipcRenderer.invoke('tex:engine'),
     compile: (p) => ipcRenderer.invoke('tex:compile', p)
   },
+  brain: {
+    status: () => ipcRenderer.invoke('brain:status'),
+    ask: (id, question, only, history) => ipcRenderer.invoke('brain:ask', id, question, only, history),
+    stop: (id) => ipcRenderer.invoke('brain:stop', id),
+    onEvent: (listener) => listen('brain:event', listener)
+  },
+  onCommand: (listener) => listen('app:command', listener),
   openUrl: (url) => ipcRenderer.invoke('app:openUrl', url),
   mcpConfig: () => ipcRenderer.invoke('app:mcpConfig'),
   onFlush: (listener) =>
     listen('app:flush', () => {
-      void listener().finally(() => ipcRenderer.send('app:flushed'))
+      void listener().then(
+        (unsaved) => ipcRenderer.send('app:flushed', unsaved),
+        () => ipcRenderer.send('app:flushed', ['your open notes'])
+      )
     })
 }
 

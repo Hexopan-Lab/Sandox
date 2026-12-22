@@ -1,6 +1,13 @@
 import { create } from 'zustand'
-import { toast, useStore } from '../store'
-import { baseName, dirName, kindOf, stem, vaultUrl } from './files'
+import { openFile, toast, useStore } from '../store'
+import { baseName, dirName, isMedia, kindOf, stem, vaultUrl } from './files'
+import { readTags } from './tags'
+
+export interface VideoSlot {
+  key: string
+  path: string
+  el: HTMLElement
+}
 
 interface PlayerState {
   path: string | null
@@ -10,17 +17,24 @@ interface PlayerState {
   rate: number
   volume: number
   repeat: boolean
+  shuffle: boolean
   queue: string[]
+  // Where videos are shown right now, and the one that keeps playing in the corner after its tab was left.
+  slots: VideoSlot[]
+  mini: string | null
+  chain: boolean
   video: string | null
   seek: { path: string; time: number; n: number } | null
 }
 
-export const usePlayer = create<PlayerState>()(() => ({ path: null, playing: false, time: 0, duration: 0, rate: 1, volume: 1, repeat: false, queue: [], video: null, seek: null }))
+export const usePlayer = create<PlayerState>()(() => ({ path: null, playing: false, time: 0, duration: 0, rate: 1, volume: 1, repeat: false, shuffle: false, queue: [], slots: [], mini: null, chain: false, video: null, seek: null }))
 
 const set = usePlayer.setState
 const get = usePlayer.getState
 const audio = new Audio()
 audio.preload = 'metadata'
+// NOTE: without this the visualiser would be given silence, because vault files count as another origin
+audio.crossOrigin = 'anonymous'
 
 const POSITIONS = 'sandox.positions'
 
@@ -38,8 +52,9 @@ export const savedPosition = (path: string): number => readPositions()[positionK
 
 export const savePosition = (path: string, value: number): void => {
   const all = readPositions()
+  // NOTE: deleting first moves the entry to the end, which keeps the list ordered by when each file was last used
+  delete all[positionKey(path)]
   if (value > 0) all[positionKey(path)] = Math.round(value * 10) / 10
-  else delete all[positionKey(path)]
   const entries = Object.entries(all)
   try {
     localStorage.setItem(POSITIONS, JSON.stringify(Object.fromEntries(entries.slice(Math.max(0, entries.length - 500)))))
@@ -82,15 +97,20 @@ audio.addEventListener('error', () => {
 
 export const playAudio = async (path: string, at?: number): Promise<void> => {
   const current = get()
+  videoEl?.pause()
+  void context?.resume()
   if (current.path !== null && current.path !== path) savePosition(current.path, audio.currentTime)
   if (current.path !== path) {
     audio.src = vaultUrl(path)
     audio.playbackRate = current.rate
     audio.volume = current.volume
-    set({ path, time: 0, duration: 0, queue: siblings(path) })
+    set({ path, time: 0, duration: 0, mini: null, ...(current.shuffle && current.queue.includes(path) ? {} : { queue: siblings(path), shuffle: false }) })
     const resume = at ?? savedPosition(path)
     if (resume > 0) audio.currentTime = resume
-    if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: stem(path), album: dirName(path) })
+    void readTags(path).then((tags) => {
+      if (get().path !== path || !('mediaSession' in navigator)) return
+      navigator.mediaSession.metadata = new MediaMetadata({ title: tags.title ?? stem(path), artist: tags.artist ?? '', album: tags.album ?? dirName(path) })
+    })
   } else if (at !== undefined) audio.currentTime = at
   try {
     await audio.play()
@@ -101,8 +121,11 @@ export const playAudio = async (path: string, at?: number): Promise<void> => {
 
 export const toggleAudio = (): void => {
   if (get().path === null) return
-  if (audio.paused) void audio.play().catch(() => undefined)
-  else audio.pause()
+  if (audio.paused) {
+    videoEl?.pause()
+    void context?.resume()
+    void audio.play().catch(() => undefined)
+  } else audio.pause()
 }
 
 export const seekAudio = (time: number): void => {
@@ -116,9 +139,16 @@ export const nudgeAudio = (delta: number): void => seekAudio(audio.currentTime +
 const step = (direction: 1 | -1, wrap: boolean): void => {
   const { path, queue } = get()
   if (path === null || queue.length === 0) return
-  const i = queue.indexOf(path) + direction
-  const next = queue[wrap ? (i + queue.length) % queue.length : i]
-  if (next !== undefined) void playAudio(next, 0)
+  const files = useStore.getState().files
+  // NOTE: a track may have been deleted since the queue was made, so the ones that are gone are stepped over
+  for (let hop = 1; hop <= queue.length; hop++) {
+    const i = queue.indexOf(path) + direction * hop
+    const next = queue[wrap ? ((i % queue.length) + queue.length) % queue.length : i]
+    if (next === undefined) return
+    if (!files.includes(next)) continue
+    void playAudio(next, 0)
+    return
+  }
 }
 
 export const nextTrack = (): void => step(1, true)
@@ -140,6 +170,39 @@ export const setVolume = (volume: number): void => {
 
 export const toggleRepeat = (): void => set({ repeat: !get().repeat })
 
+// Shuffling keeps the current track playing and puts the rest of the folder in random order behind it.
+export const toggleShuffle = (): void => {
+  const { path, shuffle } = get()
+  if (path === null) return
+  const all = siblings(path)
+  if (shuffle) {
+    set({ shuffle: false, queue: all })
+    return
+  }
+  const rest = all.filter((t) => t !== path)
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[rest[i], rest[j]] = [rest[j] as string, rest[i] as string]
+  }
+  set({ shuffle: true, queue: [path, ...rest] })
+}
+
+let context: AudioContext | null = null
+let analyser: AnalyserNode | null = null
+
+// Taps the sound for the visualiser. Once made it stays, because an audio element can be tapped only once.
+export const spectrum = (): AnalyserNode => {
+  if (analyser !== null) return analyser
+  context = new AudioContext()
+  analyser = context.createAnalyser()
+  analyser.fftSize = 512
+  analyser.smoothingTimeConstant = 0.82
+  context.createMediaElementSource(audio).connect(analyser)
+  analyser.connect(context.destination)
+  void context.resume()
+  return analyser
+}
+
 export const pauseAudio = (): void => audio.pause()
 
 export const stopAudio = (): void => {
@@ -148,7 +211,7 @@ export const stopAudio = (): void => {
   audio.pause()
   audio.removeAttribute('src')
   audio.load()
-  set({ path: null, playing: false, time: 0, duration: 0, queue: [] })
+  set({ path: null, playing: false, time: 0, duration: 0, queue: [], shuffle: false })
 }
 
 let videoEl: HTMLVideoElement | null = null
@@ -162,6 +225,56 @@ export const registerVideo = (path: string, el: HTMLVideoElement): (() => void) 
     videoEl = null
     set({ video: null })
   }
+}
+
+// A pane that wants to show a video announces its place. When it goes away while the video is playing, the video moves to the corner instead of stopping.
+export const claimSlot = (slot: VideoSlot): (() => void) => {
+  set((s) => ({ slots: [...s.slots.filter((o) => o.key !== slot.key), slot], mini: s.mini === slot.path ? null : s.mini }))
+  return () => {
+    const playing = get().video === slot.path && videoEl !== null && !videoEl.paused && !videoEl.ended
+    set((s) => {
+      const slots = s.slots.filter((o) => o !== slot)
+      return { slots, mini: playing && !slots.some((o) => o.path === slot.path) ? slot.path : s.mini }
+    })
+  }
+}
+
+export const closeMini = (): void => set({ mini: null })
+
+export const stopMedia = (): void => {
+  stopAudio()
+  set({ mini: null, slots: [], video: null })
+}
+
+// With “play next” on, the end of one video starts the next one in the same folder.
+export const videoEnded = (path: string): void => {
+  const { chain, mini, slots } = get()
+  if (!chain) return
+  const all = useStore
+    .getState()
+    .files.filter((f) => dirName(f) === dirName(path) && kindOf(f) === 'video')
+    .sort((a, b) => baseName(a).localeCompare(baseName(b), undefined, { numeric: true, sensitivity: 'base' }))
+  const next = all[all.indexOf(path) + 1]
+  if (next === undefined) return
+  requestSeek(next, 0)
+  if (mini === path) set({ mini: next })
+  else void openFile(next, { side: slots.some((s) => s.path === path && s.key === 'side') })
+}
+
+export interface Unfinished {
+  path: string
+  time: number
+}
+
+// Films, lectures and episodes that were left part of the way through, most recent first.
+export const unfinished = (): Unfinished[] => {
+  const root = `${useStore.getState().vault?.root ?? ''}|`
+  const { files } = useStore.getState()
+  return Object.entries(readPositions())
+    .filter(([key, time]) => key.startsWith(root) && time > 20)
+    .map(([key, time]) => ({ path: key.slice(root.length), time }))
+    .filter(({ path }) => isMedia(kindOf(path)) && files.includes(path))
+    .reverse()
 }
 
 export const requestSeek = (path: string, time: number): void => set({ seek: { path, time, n: ++seekId } })
@@ -187,7 +300,8 @@ if ('mediaSession' in navigator) {
 }
 
 const peaksCache = new Map<string, Promise<number[]>>()
-const MAX_WAVEFORM_BYTES = 60 * 1024 * 1024
+// NOTE: decoding needs the whole track in memory uncompressed, about ten times its size on disk, so long recordings get a plain bar instead
+const MAX_WAVEFORM_BYTES = 24 * 1024 * 1024
 
 export const waveform = (path: string, buckets = 480): Promise<number[]> => {
   const key = positionKey(path)
@@ -198,22 +312,18 @@ export const waveform = (path: string, buckets = 480): Promise<number[]> => {
     if (size > MAX_WAVEFORM_BYTES) return []
     const bytes = await window.sandox.vault.readBinary(path)
     const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-    const ctx = new AudioContext()
-    try {
-      const buffer = await ctx.decodeAudioData(data)
-      const channel = buffer.getChannelData(0)
-      const span = Math.max(1, Math.floor(channel.length / buckets))
-      const stride = Math.max(1, Math.floor(span / 200))
-      const peaks = Array.from({ length: buckets }, (_v, i) => {
-        let max = 0
-        for (let j = i * span; j < Math.min(channel.length, (i + 1) * span); j += stride) max = Math.max(max, Math.abs(channel[j] ?? 0))
-        return max
-      })
-      const top = Math.max(...peaks, 0.01)
-      return peaks.map((p) => p / top)
-    } finally {
-      void ctx.close()
-    }
+    const ctx = new OfflineAudioContext(1, 1, 16_000)
+    const buffer = await ctx.decodeAudioData(data)
+    const channel = buffer.getChannelData(0)
+    const span = Math.max(1, Math.floor(channel.length / buckets))
+    const stride = Math.max(1, Math.floor(span / 200))
+    const peaks = Array.from({ length: buckets }, (_v, i) => {
+      let max = 0
+      for (let j = i * span; j < Math.min(channel.length, (i + 1) * span); j += stride) max = Math.max(max, Math.abs(channel[j] ?? 0))
+      return max
+    })
+    const top = Math.max(...peaks, 0.01)
+    return peaks.map((p) => p / top)
   })().catch(() => [])
   peaksCache.set(key, job)
   return job

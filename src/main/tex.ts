@@ -32,12 +32,13 @@ const findEngine = async (): Promise<{ name: string; bin: string } | null> => {
 
 export const engine = async (): Promise<string | null> => (await findEngine())?.name ?? null
 
-const argsFor = (name: string, outDir: string, file: string): string[] =>
+// NOTE: latexmk runs a .latexmkrc found next to the document as a program, and TeX can be asked to run shell commands. A folder someone sent you must not be able to do either, so both are off; your own ~/.latexmkrc still counts.
+const argsFor = (name: string, outDir: string, file: string, ownRc: string | null): string[] =>
   name === 'latexmk'
-    ? ['-pdf', '-interaction=nonstopmode', '-halt-on-error', '-file-line-error', `-outdir=${outDir}`, file]
+    ? ['-norc', ...(ownRc === null ? [] : ['-r', ownRc]), '-latexoption=-no-shell-escape', '-pdf', '-interaction=nonstopmode', '-halt-on-error', '-file-line-error', `-outdir=${outDir}`, file]
     : name === 'tectonic'
       ? ['--outdir', outDir, '--keep-logs', file]
-      : ['-interaction=nonstopmode', '-halt-on-error', '-file-line-error', `-output-directory=${outDir}`, file]
+      : ['-no-shell-escape', '-interaction=nonstopmode', '-halt-on-error', '-file-line-error', `-output-directory=${outDir}`, file]
 
 export const compile = async (rel: string): Promise<TexResult> => {
   const found = await findEngine()
@@ -46,10 +47,12 @@ export const compile = async (rel: string): Promise<TexResult> => {
   const outRel = `.sandox/tex/${createHash('sha1').update(rel).digest('hex').slice(0, 12)}`
   const outDir = resolveInVault(outRel)
   await mkdir(outDir, { recursive: true })
+  const rc = join(homedir(), '.latexmkrc')
+  const ownRc = await access(rc).then(() => rc, () => null)
   const log = await new Promise<string>((done) => {
     execFile(
       found.bin,
-      argsFor(found.name, outDir, basename(full)),
+      argsFor(found.name, outDir, './' + basename(full), ownRc),
       { cwd: dirname(full), timeout: 180_000, maxBuffer: 32 * 1024 * 1024, env: { ...process.env, PATH: searchDirs().join(delimiter) } },
       (err, stdout, stderr) => done(`${stdout}\n${stderr}${err !== null && err.killed === true ? '\nTimed out after 3 minutes.' : ''}`)
     )

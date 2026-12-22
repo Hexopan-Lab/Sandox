@@ -3,6 +3,7 @@ import hljs from 'highlight.js/lib/common'
 import yaml from 'js-yaml'
 import katex from 'katex'
 import { Marked, type Tokens } from 'marked'
+import { fencedLines, TASK_LINE } from '@shared/tasks'
 import { baseName, formatTime, kindOf, parseTarget, resolveLink, resolveRelative, safeDecode, slug, stem, vaultUrl } from './files'
 
 export interface Frontmatter {
@@ -11,7 +12,7 @@ export interface Frontmatter {
   error: string | null
 }
 
-const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/
+const FRONTMATTER = /^\u{feff}?---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/u
 
 export const splitFrontmatter = (src: string): Frontmatter => {
   const m = FRONTMATTER.exec(src)
@@ -40,13 +41,18 @@ const CALLOUT_ICONS: Record<string, string> = {
 export interface RenderContext {
   path: string
   files: string[]
-  rev: number
+  // How often each file changed on disk since the vault was opened, so a changed picture is loaded again and an unchanged one is not.
+  revs: Record<string, number>
   embeds?: boolean
+  // The line of the file this text starts on, so each checkbox knows which line it stands for.
+  line?: number
 }
 
 const PURIFY = {
   ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|vault|data):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
-  ADD_ATTR: ['data-target', 'data-tag', 'data-path', 'data-href', 'data-embed', 'controls', 'preload']
+  ADD_ATTR: ['data-target', 'data-tag', 'data-path', 'data-href', 'data-embed', 'data-line', 'controls', 'preload'],
+  // NOTE: a style sheet or a form inside a note would act on the whole window, not only on the note
+  FORBID_TAGS: ['style', 'form']
 }
 
 export const renderMath = (tex: string, display: boolean, macros: Record<string, string> = {}): string =>
@@ -59,7 +65,7 @@ const mediaTag = (path: string, rev: number): string | null => {
   return null
 }
 
-const linkLabel = (target: string): string => {
+export const linkLabel = (target: string): string => {
   const link = parseTarget(target)
   const name = kindOf(link.file) === 'markdown' ? stem(link.file) : baseName(link.file)
   if (link.time !== null) return `▸ ${formatTime(link.time)} · ${name}`
@@ -69,8 +75,11 @@ const linkLabel = (target: string): string => {
 
 const buildMarked = (ctx: RenderContext): Marked => {
   const md: Marked = new Marked({ gfm: true, breaks: false })
+  const revOf = (path: string): number => ctx.revs[path] ?? 0
+  const urlOf = (path: string): string => vaultUrl(path, revOf(path))
+  const assetPath = (href: string): string => resolveLink(safeDecode(href), ctx.files, ctx.path) ?? resolveRelative(ctx.path, safeDecode(href))
   const resolveAsset = (href: string): string =>
-    /^(https?:|data:|vault:)/i.test(href) ? href : vaultUrl(resolveRelative(ctx.path, safeDecode(href)), ctx.rev)
+    /^(https?:|data:|vault:)/i.test(href) ? href : urlOf(assetPath(href))
 
   md.use({
     extensions: [
@@ -94,9 +103,9 @@ const buildMarked = (ctx: RenderContext): Marked => {
           const resolved = resolveLink(target, ctx.files, ctx.path)
           if (token.embed === true && resolved !== null && kindOf(resolved) === 'image') {
             const width = alias !== null && /^\d+(x\d+)?$/.test(alias) ? ` width="${alias.split('x')[0]}"` : ''
-            return `<img src="${vaultUrl(resolved, ctx.rev)}" alt="${escapeHtml(target)}"${width}>`
+            return `<img src="${urlOf(resolved)}" alt="${escapeHtml(target)}"${width}>`
           }
-          const media = token.embed === true && resolved !== null ? mediaTag(resolved, ctx.rev) : null
+          const media = token.embed === true && resolved !== null ? mediaTag(resolved, revOf(resolved)) : null
           if (media !== null) return media
           const label = escapeHtml(alias ?? linkLabel(target))
           // NOTE: an embedded note is filled in by the preview after rendering, because its text has to be read first
@@ -183,7 +192,7 @@ const buildMarked = (ctx: RenderContext): Marked => {
         return `<input type="checkbox" class="task"${checked ? ' checked' : ''}> `
       },
       image({ href, title, text }: Tokens.Image): string {
-        const media = /^(https?:|data:|vault:)/i.test(href) ? null : mediaTag(resolveRelative(ctx.path, safeDecode(href)), ctx.rev)
+        const media = /^(https?:|data:|vault:)/i.test(href) ? null : mediaTag(assetPath(href), revOf(assetPath(href)))
         if (media !== null) return media
         return `<img src="${escapeHtml(resolveAsset(href))}" alt="${escapeHtml(text)}"${title === null || title === undefined ? '' : ` title="${escapeHtml(title)}"`}>`
       },
@@ -198,24 +207,25 @@ const buildMarked = (ctx: RenderContext): Marked => {
   return md
 }
 
-export const renderMarkdown = (src: string, ctx: RenderContext): string =>
-  DOMPurify.sanitize(buildMarked(ctx).parse(src, { async: false }), PURIFY)
+// Characters from Unicode's private range that carry a line number through the Markdown parser. No text uses them.
+const MARK = 0xe000
+const markOf = (line: number): string => String.fromCodePoint(MARK, ...[...String(line)].map((d) => MARK + 16 + Number(d)), MARK + 1)
+const lineOf = (mark: string): number => Number([...mark].map((c) => (c.codePointAt(0) ?? 0) - MARK - 16).join(''))
+const CHECKBOX = /(<input type="checkbox" class="task")([^>]*>(?:\s|<p>)*)\u{e000}([\u{e010}-\u{e019}]+)\u{e001}/gu
+const LEFTOVER = /\u{e000}[\u{e010}-\u{e019}]+\u{e001}/gu
+// NOTE: each block takes its direction from its own first letter, so Persian, Arabic and Hebrew read from the right next to English
+const BLOCKS = /<(p|li|ul|ol|h[1-6]|blockquote|th|td)(?=>)/g
 
-const TASK = /^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/
-
-export const toggleTask = (src: string, n: number): string => {
-  let count = 0
-  let fenced = false
-  return src
-    .split('\n')
-    .map((line) => {
-      if (/^\s*(```|~~~)/.test(line)) fenced = !fenced
-      if (fenced || !TASK.test(line)) return line
-      const hit = count === n
-      count += 1
-      return hit ? line.replace(TASK, (_m, a: string, c: string, b: string) => `${a}${c === ' ' ? 'x' : ' '}${b}`) : line
-    })
-    .join('\n')
+export const renderMarkdown = (src: string, ctx: RenderContext): string => {
+  const lines = src.split('\n')
+  const fenced = fencedLines(lines)
+  const marked = lines.map((line, i) => (fenced[i] === true ? line : line.replace(TASK_LINE, (_m, a: string, c: string, b: string, rest: string) => a + c + b + markOf((ctx.line ?? 0) + i) + rest))).join('\n')
+  const html = buildMarked(ctx)
+    .parse(marked, { async: false })
+    .replace(CHECKBOX, (_m, open: string, rest: string, mark: string) => `${open} data-line="${lineOf(mark)}"${rest}`)
+    .replace(LEFTOVER, '')
+    .replace(BLOCKS, '<$1 dir="auto"')
+  return DOMPurify.sanitize(html, PURIFY)
 }
 
 export const wordCount = (src: string): number => {
@@ -231,13 +241,12 @@ export interface Heading {
 
 export const headingsOf = (src: string): Heading[] => {
   const out: Heading[] = []
-  let fenced = false
   const lines = src.split('\n')
+  const fenced = fencedLines(lines)
   const skip = FRONTMATTER.exec(src)?.[0].split('\n').length ?? 0
   lines.forEach((line, i) => {
     if (i < skip - 1) return
-    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced
-    const m = fenced ? null : /^(#{1,6})\s+(.+?)\s*#*$/.exec(line)
+    const m = fenced[i] === true ? null : /^(#{1,6})\s+(.+?)\s*#*$/.exec(line)
     if (m !== null) out.push({ level: (m[1] ?? '').length, text: (m[2] ?? '').replace(/[*_`=]|\[\[|\]\]/g, ''), line: i })
   })
   return out

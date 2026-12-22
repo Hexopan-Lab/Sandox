@@ -1,7 +1,7 @@
 import yaml from 'js-yaml'
 import { create } from 'zustand'
 import { readForContext, useStore } from '../store'
-import { baseName, dirName, extOf, isTextKind, kindOf, stem } from './files'
+import { baseName, dirName, isTextKind, kindOf, stem, transcriptFor } from './files'
 import { splitFrontmatter } from './markdown'
 import { pdfText } from './pdf'
 
@@ -115,9 +115,8 @@ const analyzeFile = async (path: string): Promise<{ terms: [string, number][]; p
   else if (kind === 'docx') addWords(counts, (await window.sandox.vault.docx(path)).text.slice(0, 200_000), 1)
   else if (kind === 'video' || kind === 'audio') {
     // NOTE: a recording has no text of its own, so the subtitle file next to it stands in for what is said in it
-    const prefix = path.slice(0, path.length - extOf(path).length).toLowerCase()
-    const transcript = useStore.getState().files.find((f) => f.toLowerCase().startsWith(prefix) && /\.(vtt|srt)$/i.test(f))
-    if (transcript !== undefined) addWords(counts, (await readForContext(transcript)).replace(/^\d+$|-->.*$|^WEBVTT.*$/gm, ' ').slice(0, 200_000), 1)
+    const transcript = transcriptFor(path, useStore.getState().files)
+    if (transcript !== null) addWords(counts, (await readForContext(transcript)).replace(/^\d+$|-->.*$|^WEBVTT.*$/gm, ' ').slice(0, 200_000), 1)
   } else if (isTextKind(kind)) addWords(counts, (await readForContext(path)).slice(0, 200_000), 1)
   props.push(`type:${kind}`)
   const terms = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, TERMS_PER_FILE)
