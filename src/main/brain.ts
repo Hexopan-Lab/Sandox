@@ -31,7 +31,7 @@ let child: ChildProcessWithoutNullStreams | null = null
 let nextId = 1_000_000
 const waiting = new Map<number, (reply: Reply) => void>()
 
-const helper = (): string => (app.isPackaged ? join(process.resourcesPath, 'brain', 'sandox-brain') : join(app.getAppPath(), 'build', 'brain', 'sandox-brain'))
+const helper = (): string => (app.isPackaged ? join(process.resourcesPath, 'brain', 'sandox-brain') : join(app.getAppPath(), 'build', 'brain', 'arm64', 'sandox-brain'))
 
 const start = (): ChildProcessWithoutNullStreams => {
   if (child !== null) return child
@@ -70,7 +70,12 @@ const readStatus = (): Promise<Reply | null> => {
     }
     const timer = setTimeout(() => finish(null), 8000)
     waiting.set(id, finish)
-    send({ id, op: 'status' })
+    // NOTE: a helper made for another processor fails right here; Ask then shows passages instead of an answer
+    try {
+      send({ id, op: 'status' })
+    } catch {
+      finish(null)
+    }
   })
 }
 

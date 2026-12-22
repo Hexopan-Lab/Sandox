@@ -21,9 +21,15 @@ mac:
     - target: zip
       arch: [arm64, x64]
   darkModeSupport: true
-  identity: null
+  # Sealed without an Apple account ("-"). Left unsigned, macOS calls a downloaded copy damaged; like this it asks once and then opens it.
+  # The hardened runtime needs a real Apple certificate, so it stays off until there is one.
+  identity: "-"
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  artifactName: ${productName}-${version}-${arch}.${ext}
+  # The on-device assistant exists only for Apple silicon, so there is no such folder for Intel.
   extraResources:
-    - from: build/brain
+    - from: build/brain/${arch}
       to: brain
   extendInfo:
     NSDocumentsFolderUsageDescription: Sandox reads and writes the notes in your vault.

@@ -102,7 +102,15 @@ Home shows the film you left halfway, your recent files and everything still to 
 
 ## Get it
 
-There is no ready-made download yet. Building it takes three commands and [Node.js 22](https://nodejs.org) or newer:
+### Mac
+
+**[Download the latest version](https://github.com/Hexopan-Lab/Sandox/releases/latest)**. Pick **apple-silicon** for an M1 or newer, **intel** for an older Mac, and drag Sandox to Applications.
+
+Sandox is not notarized by Apple yet, so macOS stops it the first time. Open it once, choose **Done**, then go to **System Settings → Privacy & Security** and choose **Open Anyway**.
+
+### Build it yourself
+
+You need [Node.js 22](https://nodejs.org) or newer.
 
 ```bash
 git clone https://github.com/Hexopan-Lab/Sandox.git
@@ -110,21 +118,19 @@ cd Sandox
 npm install
 ```
 
-Then, for your system:
-
 | | Command | You get |
 |---|---|---|
-| **macOS** (Apple silicon) | `npm run app:mac` | `dist/mac-arm64/Sandox.app`. Drag it to Applications |
+| **macOS** (Apple silicon) | `npm run app:mac` | `dist/mac-arm64/Sandox.app` |
 | **Windows** | `npm run dist:win` | An installer in `dist/` |
 | **Linux** | `npm run dist:linux` | An AppImage and a `.deb` in `dist/` |
 
-Version 0.6 has been tested on macOS. The Windows and Linux builds need testers, and [reports are welcome](https://github.com/Hexopan-Lab/Sandox/issues).
+So far Sandox has been tested on macOS. The Windows and Linux builds need testers, and [reports are welcome](https://github.com/Hexopan-Lab/Sandox/issues).
 
 <details>
 <summary><b>What on-device answers need</b></summary>
 <br>
 
-macOS 26 or later, a Mac with Apple Intelligence turned on, and the Swift compiler when you build (`xcode-select --install`). Without them everything else works, and Ask shows the passages it found instead of a written answer. Apple's model supports a fixed list of languages; Persian is not on it yet.
+An Apple silicon Mac with macOS 26 or later and Apple Intelligence turned on. If you build Sandox yourself, also the Swift compiler (`xcode-select --install`). Without them everything else works, and Ask shows the passages it found instead of a written answer. Apple's model supports a fixed list of languages; Persian is not on it yet.
 
 </details>
 

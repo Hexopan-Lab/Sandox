@@ -1,0 +1,112 @@
+name: Release
+
+# Pushing a tag such as v1.2.3 tests the app, builds it for both kinds of Mac and publishes the downloads.
+#   git tag v1.2.3 && git push origin v1.2.3
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    # macOS 26 has the Swift SDK the on-device assistant is built with. Both versions are built here; the Intel one needs no Intel machine.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Take the version from the tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::The tag must look like v1.2.3"; exit 1; }
+          npm version "$version" --no-git-tag-version --allow-same-version
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+      - name: Build the on-device assistant
+        run: npm run build:brain
+        env:
+          REQUIRE_BRAIN: '1'
+
+      - name: Build the app
+        run: |
+          npm run build
+          npx electron-builder --mac dmg --arm64 --x64 --publish never
+
+      - name: Check both apps
+        run: |
+          check() {
+            codesign --verify --deep --strict "$1"
+            [ "$(lipo -archs "$1/Contents/MacOS/Sandox")" = "$2" ]
+            [ "$(defaults read "$PWD/$1/Contents/Info.plist" CFBundleShortVersionString)" = "$VERSION" ]
+          }
+          check dist/mac-arm64/Sandox.app arm64
+          check dist/mac/Sandox.app x86_64
+          test -x dist/mac-arm64/Sandox.app/Contents/Resources/brain/sandox-brain
+
+      - name: Name the downloads
+        run: |
+          mkdir release
+          mv "dist/Sandox-$VERSION-arm64.dmg" "release/Sandox-$VERSION-mac-apple-silicon.dmg"
+          mv "dist/Sandox-$VERSION-x64.dmg" "release/Sandox-$VERSION-mac-intel.dmg"
+          cd release && shasum -a 256 *.dmg | tee SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cat > notes.md <<EOF
+          ## Download
+
+          | Your Mac | File |
+          |---|---|
+          | **Apple silicon** (M1 or newer) | \`Sandox-$version-mac-apple-silicon.dmg\` |
+          | **Intel** | \`Sandox-$version-mac-intel.dmg\` |
+
+          Not sure? Open the Apple menu and choose **About This Mac**.
+
+          ## Opening it the first time
+
+          This build is not notarized by Apple, so macOS stops it once.
+
+          1. Open the disk image and drag Sandox to Applications.
+          2. Open Sandox. macOS says it could not verify it. Choose **Done**.
+          3. Go to **System Settings → Privacy & Security**, scroll down and choose **Open Anyway**.
+
+          Written answers in Ask need Apple silicon, macOS 26 or later and Apple Intelligence. Everything else works on both.
+          EOF
+          flags=()
+          case "$version" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --title "Sandox $version" --notes-file notes.md --generate-notes "${flags[@]}"
