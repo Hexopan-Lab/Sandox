@@ -9,13 +9,15 @@ on:
 permissions:
   contents: read
 
+# Pushing the same tag again replaces a run that is stuck.
 concurrency:
   group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    # macOS 26 has the Swift SDK the on-device assistant is built with. Both versions are built here; the Intel one needs no Intel machine.
-    runs-on: macos-26
+    # macOS 26 has the Swift SDK the on-device assistant is built with. One machine builds both versions, and Intel ones are less often fully booked.
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
